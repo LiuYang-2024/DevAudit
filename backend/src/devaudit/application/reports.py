@@ -5,6 +5,7 @@ from devaudit.domain.verdict import VERDICTS, delivery
 
 from .base import now, pick, uid
 from .projects import Projects
+from .purge import trim_report
 
 
 def summary(row):
@@ -101,7 +102,7 @@ class Reports(Projects):
             )
         ]
         exchange = None
-        if linked:
+        if linked and not payload.get("purged"):
             last = linked[-1]
             exchange = {
                 "attempt_id": last["id"],
@@ -187,6 +188,13 @@ class Reports(Projects):
             entries=entries,
             reviews=history,
         )
+        if (b["runtime_json"] or {}).get("purge_state"):
+            # The deleted temporary index included requirements without findings.
+            previous = tx.get(
+                "report_snapshots", batch_id=bid, report_revision=rev - 1
+            )["report_json"]
+            report["requirements"] = previous["requirements"]
+            report = trim_report(report)
         report = self.cleaner.clean(report)
         tx.insert(
             "report_snapshots",

@@ -48,7 +48,7 @@ def loopback(app):
 
 
 @contextmanager
-def lab(root):
+def demo(root):
     name = "demo_" + uuid4().hex
     spec = importlib.util.spec_from_file_location(name, root / "src" / "__init__.py")
     sys.modules[name] = importlib.util.module_from_spec(spec)
@@ -56,10 +56,20 @@ def lab(root):
         target = import_module(name + ".app").app
         keys = {role: uuid4().hex for role in ("admin", "normal_user")}
         target.state.roles = {"Bearer " + key: role for role, key in keys.items()}
+        yield SimpleNamespace(app=target, keys=keys, requests=target.state.requests)
+    finally:
+        for key in list(sys.modules):
+            if key == name or key.startswith(name + "."):
+                sys.modules.pop(key, None)
+
+
+@contextmanager
+def lab(root):
+    with demo(root) as target:
         mock = FastAPI()
         state = SimpleNamespace(
-            keys=keys,
-            requests=target.state.requests,
+            keys=target.keys,
+            requests=target.requests,
             model_calls=[],
             authenticated=[],
             reply={"candidates": []},
@@ -109,9 +119,5 @@ def lab(root):
                 return {"message": {"content": content}}
             return {"choices": [{"message": {"content": content}}]}
 
-        with loopback(target) as state.url, loopback(mock) as state.model_url:
+        with loopback(target.app) as state.url, loopback(mock) as state.model_url:
             yield state
-    finally:
-        for key in list(sys.modules):
-            if key == name or key.startswith(name + "."):
-                sys.modules.pop(key, None)

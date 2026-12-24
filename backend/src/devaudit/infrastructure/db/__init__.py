@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,6 +9,27 @@ from sqlalchemy import URL
 
 from alembic import command
 from devaudit.domain.safety import Problem, canonical, conflict
+
+
+@contextmanager
+def single_writer(path):
+    """Hold an OS lock across service lifetime, including checkpoint commits."""
+    path = path.resolve()
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Problem("DATABASE_BUSY", 409, "请先停止同库服务") from None
+        yield
 
 
 def foreign_keys(connection, record=None):
@@ -92,6 +114,33 @@ class Transaction:
         if not rows:
             raise Problem("NOT_FOUND", 404, "资源不可见")
         return rows[0]
+
+    def purge_candidates(self, workspace, bid, cutoff):
+        rows = self.conn.execute(
+            """
+            SELECT b.id, CASE
+              WHEN b.status NOT IN ('REPORT_READY','FAILED','CANCELLED')
+                   OR julianday(b.finished_at) IS NULL THEN 'active_or_unfinished'
+              WHEN EXISTS (
+                SELECT 1 FROM execution_attempts ea
+                 WHERE ea.batch_id=b.id AND ea.is_mutating=1
+                   AND ea.exec_status='UNKNOWN_OUTCOME'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM human_reviews hr
+                      WHERE hr.attempt_id=ea.id
+                        AND hr.decision='resolve_unknown_outcome'
+                   )
+              ) THEN 'unresolved_write'
+              WHEN json_extract(b.runtime_json,'$.purge_state')='done' THEN 'done'
+              ELSE 'eligible' END AS reason
+            FROM audit_batches b JOIN projects p ON p.id=b.project_id
+            WHERE p.workspace_id=? AND
+                (b.id=? OR julianday(b.finished_at)<julianday(?))
+            ORDER BY b.finished_at, b.id
+            """,
+            (workspace, bid, cutoff),
+        )
+        return [dict(row) for row in rows]
 
     def update(self, table, criteria, **row):
         assignments = ",".join(f"{k}=?" for k in row)

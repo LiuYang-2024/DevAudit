@@ -1,2 +1,4 @@
 .import_linter_cache/
 *.db-journal
+*.db.lock
+*.checkpoints.sqlite-*

@@ -1,0 +1,180 @@
+$ pytest -v -s --tb=short
+============================= test session starts =============================
+platform win32 -- Python 3.13.11, pytest-9.2.0, pluggy-1.7.0 -- [workspace]\backend\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: [workspace]\backend
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0, langsmith-0.18.2
+collecting ... collected 117 items
+
+tests/test_api.py::test_gate_and_spa PASSED
+tests/test_api.py::test_strict_requests[patch0] PASSED
+tests/test_api.py::test_strict_requests[patch1] PASSED
+tests/test_api.py::test_strict_requests[patch2] PASSED
+tests/test_api.py::test_strict_requests[patch3] PASSED
+tests/test_api.py::test_strict_requests[patch4] PASSED
+tests/test_api.py::test_strict_requests[patch5] PASSED
+tests/test_api.py::test_strict_requests[patch6] PASSED
+tests/test_api.py::test_strict_requests[patch7] PASSED
+tests/test_api.py::test_strict_requests[patch8] PASSED
+tests/test_api.py::test_strict_requests[patch9] PASSED
+tests/test_api.py::test_keys_alias_dual_version_filter PASSED
+tests/test_api.py::test_models_and_reauth PASSED
+tests/test_api.py::test_d3_frozen_binding_and_role_isolation PASSED
+tests/test_api.py::test_canary_all_s1_outputs PASSED
+tests/test_batches.py::test_single_active_and_concurrent_replay PASSED
+tests/test_batches.py::test_sse_replay_and_cursor PASSED
+tests/test_batches.py::test_cancel_then_late_scan PASSED
+tests/test_batches.py::test_report_cancel_mutual_exclusion PASSED
+tests/test_batches.py::test_review_revision_and_raw_counts PASSED
+tests/test_batches.py::test_unknown_write_no_retry_reconciliation[True] PASSED
+tests/test_batches.py::test_unknown_write_no_retry_reconciliation[False] PASSED
+tests/test_batches.py::test_readonly_export_intersection PASSED
+tests/test_batches.py::test_ready_unknown_review_revision PASSED
+tests/test_domain.py::test_independent_build[None-None-None-user_declared_only] PASSED
+tests/test_domain.py::test_independent_build[a-None-None-unverifiable] PASSED
+tests/test_domain.py::test_independent_build[a-a-True-unverifiable] PASSED
+tests/test_domain.py::test_independent_build[a-b-True-mismatch_detected] PASSED
+tests/test_domain.py::test_independent_build[a-a-False-verified_match] PASSED
+tests/test_domain.py::test_guard_dimensions PASSED
+tests/test_domain.py::test_proposal_cannot_set_verdict PASSED
+tests/test_domain.py::test_policy_and_response_precedence PASSED
+tests/test_domain.py::test_priority_and_review_cutoff PASSED
+tests/test_domain.py::test_samples PASSED
+tests/test_domain.py::test_scoring_non_circularity_and_dedup PASSED
+tests/test_domain.py::test_no_rules_no_contract_failure PASSED
+tests/test_domain.py::test_cli_exit_codes {"code":"INVALID_INPUT","message":"请检查参数、数据库和授权输入"}
+{"experiment":"E0-static","suite":"demo-report-app"}
+{"passed":false}
+PASSED
+tests/test_domain.py::test_sanitizer PASSED
+tests/test_inputs.py::test_forced_exclusions[.env.test] PASSED
+tests/test_inputs.py::test_forced_exclusions[sub/.ENVrc] PASSED
+tests/test_inputs.py::test_forced_exclusions[private.PEM] PASSED
+tests/test_inputs.py::test_forced_exclusions[secrets/a] PASSED
+tests/test_inputs.py::test_forced_exclusions[credentials/config] PASSED
+tests/test_inputs.py::test_forced_exclusions[.aws/config] PASSED
+tests/test_inputs.py::test_forced_exclusions[.ssh/id_rsa] PASSED
+tests/test_inputs.py::test_forced_exclusions[AppData/Local/test] PASSED
+tests/test_inputs.py::test_forced_exclusions[a.key] PASSED
+tests/test_inputs.py::test_forced_exclusions[cert.pfx] PASSED
+tests/test_inputs.py::test_forced_exclusions[.git/config] PASSED
+tests/test_inputs.py::test_escape_and_link_recheck PASSED
+tests/test_inputs.py::test_local_only[http://169.254.169.254] PASSED
+tests/test_inputs.py::test_local_only[http://127.1] PASSED
+tests/test_inputs.py::test_local_only[http://127.0.0.1.example] PASSED
+tests/test_inputs.py::test_local_only[[redacted-userinfo]] PASSED
+tests/test_inputs.py::test_local_only[[redacted-query]] PASSED
+tests/test_inputs.py::test_local_only[file:///foo] PASSED
+tests/test_inputs.py::test_local_only[https://[::1]#bad] PASSED
+tests/test_inputs.py::test_local_only[http://127.0.0.1:0] PASSED
+tests/test_inputs.py::test_no_unsafe_yaml_and_local_refs PASSED
+tests/test_inputs.py::test_independent_probes_and_cache_invalidation[-verified_match] PASSED
+tests/test_inputs.py::test_independent_probes_and_cache_invalidation[/different-mismatch_detected] PASSED
+tests/test_inputs.py::test_independent_probes_and_cache_invalidation[/partial-unverifiable] PASSED
+tests/test_inputs.py::test_matching_urls_never_self_attest PASSED
+tests/test_inputs.py::test_redirect_and_static_no_traffic PASSED
+tests/test_inputs.py::test_ast_import_free_prefix_and_cycles PASSED
+tests/test_inputs.py::test_drift_before_scan_fails_closed PASSED
+tests/test_live.py::test_live_loopback_process PASSED
+tests/test_s2_gates.py::test_model_probe_self_check[ollama] PASSED
+tests/test_s2_gates.py::test_model_probe_self_check[gemini] PASSED
+tests/test_s2_gates.py::test_model_probe_self_check[openai_compatible] PASSED
+tests/test_s2_gates.py::test_strict_or_and_local_declaration PASSED
+tests/test_s2_gates.py::test_preview_double_pause_ai_d3_and_replay PASSED
+tests/test_s2_gates.py::test_ai_fallback_no_key_and_dispatch_interrupted PASSED
+tests/test_s2_gates.py::test_cancel_before_gate_commit[17] PASSED
+tests/test_s2_gates.py::test_cancel_before_gate_commit[25] PASSED
+tests/test_s2_gates.py::test_cancel_before_gate_commit[26] PASSED
+tests/test_s2_gates.py::test_plan_export_intersection_revisions_no_credentials PASSED
+tests/test_s2_gates.py::test_ac16_independent_dynamic_and_static_batches PASSED
+tests/test_s2_gates.py::test_ac20_crash_registered_before_or_after_send[0] PASSED
+tests/test_s2_gates.py::test_ac20_crash_registered_before_or_after_send[1] PASSED
+tests/test_s2_gates.py::test_d3_rebind_frozen_target_retry_same_key_and_pending_recovery PASSED
+tests/test_s2_gates.py::test_missing_roles_skip_without_blocking PASSED
+tests/test_s2_gates.py::test_401_per_role_threshold[1-2] PASSED
+tests/test_s2_gates.py::test_401_per_role_threshold[2-1] PASSED
+tests/test_s2_gates.py::test_401_per_role_threshold[3-0] PASSED
+tests/test_s2_gates.py::test_custom_expected_separate_original_and_traceability PASSED
+tests/test_s2_gates.py::test_revision_download_isolation_and_escape PASSED
+tests/test_s2_gates.py::test_production_policy_server_rejects_confirmed_write PASSED
+tests/test_s2_gates.py::test_cancel_during_write_and_late_success PASSED
+tests/test_s2_gates.py::test_assertion_failures_and_expected_401_reset PASSED
+tests/test_s2_gates.py::test_e1_candidates_facts_and_redaction PASSED
+tests/test_s2_gates.py::test_s1_waiting_digest_upgrade_once PASSED
+tests/test_s2_gates.py::test_cli_dynamic_regression[E0] PASSED
+tests/test_s2_gates.py::test_cli_dynamic_regression[E1] PASSED
+tests/test_s2_gates.py::test_exported_suite_actual_loopback_execution PASSED
+tests/test_s2_gates.py::test_gate_same_key_concurrent_single_approval PASSED
+tests/test_s2_gates.py::test_missing_sample_edit_and_skipped_attempt PASSED
+tests/test_s4_cli.py::test_scan_exit_contract[READY_TO_SHIP-0] PASSED
+tests/test_s4_cli.py::test_scan_exit_contract[CONDITIONAL-0] PASSED
+tests/test_s4_cli.py::test_scan_exit_contract[BLOCKED-1] PASSED
+tests/test_s4_cli.py::test_scan_exit_contract[UNDETERMINED-2] PASSED
+tests/test_s4_cli.py::test_real_console_exit_codes_and_yaml scan REPORT_READY UNDETERMINED exit 2
+scan REPORT_READY BLOCKED exit 1
+scan REPORT_READY CONDITIONAL exit 0
+scan None STRICT_OFFLINE_CONFLICT exit 3
+scan WAITING_HUMAN None exit 2
+scan REPORT_READY CONDITIONAL exit 0
+YAML env reference: zero target requests, zero leaks in CLI output/logs, DB and checkpoints
+PASSED
+tests/test_s4_cli.py::test_privacy_then_human_fallback_no_calls D2 default fail exit 2, static-only D2 fallback_deterministic -> P5 static_only_report -> BLOCKED exit 1, model/target calls 0
+PASSED
+tests/test_s4_cli.py::test_purge_invalid_selection[argv0] {"code":"INVALID_INPUT","message":"请检查参数、数据库和授权输入"}
+PASSED
+tests/test_s4_cli.py::test_purge_invalid_selection[argv1] {"code":"INVALID_INPUT","message":"请检查参数、数据库和授权输入"}
+PASSED
+tests/test_s4_cli.py::test_purge_invalid_selection[argv2] {"code":"INVALID_INPUT","message":"请检查参数、数据库和授权输入"}
+PASSED
+tests/test_s4_cli.py::test_purge_invalid_selection[argv3] {"code":"INVALID_INPUT","message":"请检查参数、数据库和授权输入"}
+PASSED
+tests/test_s4_cli.py::test_purge_invalid_selection[argv4] {"code":"INVALID_INPUT","message":"请检查参数、数据库和授权输入"}
+PASSED
+tests/test_s4_cli.py::test_purge_invalid_selection[argv5] {"code":"INVALID_INPUT","message":"请检查参数、数据库和授权输入"}
+PASSED
+tests/test_s4_cli.py::test_scan_publication_failure_is_runtime_error scan report transaction failed safely, exit 3
+PASSED
+tests/test_s4_cli.py::test_purge_business_rollback_and_retry {"batches":[{"id":"8b5184690bbb43cea8f083d9fdafc26e","reason":"eligible"}],"dry_run":false}
+{"completed":true}
+purge business fault rolled back, pending -> done on retry
+PASSED
+tests/test_s4_cli.py::test_purge_retention_retry_and_history purge finished_at, active skip, dry-run unchanged, checkpoint fault pending -> done, independent export and revision history retained
+PASSED
+tests/test_s4_http.py::test_browser_http_and_revision_isolation {"code":"DATABASE_BUSY","message":"请检查参数、数据库和授权输入"}
+127.0.0.1 exchange 303 -> /, Strict HttpOnly, reuse 401, Host/Origin 403, concurrent purge denied
+SPA / /projects/... /models /batches/... OK, local JS CSS fonts OK, unknown API JSON 404
+OP01-07 aliases, roles, declared/runtime OpenAPI and runtime probe OK
+OP15/18/24-27 missing write confirmation 400, 11 approved GET in ZIP, no extra calls
+OP19 SSE WAITING_HUMAN -> DYNAMIC_TESTING -> REPORT_GENERATING -> REPORT_READY
+OP21-23/28-29 11 actual GET, 10 PASSED, 1 known defect, HTML+MD r1/r2 isolated, X-Report-Revision OK
+{"batches":[{"id":"0a4d5380f3b84616a5db7e8e621f01f0","reason":"eligible"}],"dry_run":false}
+{"completed":true}
+R-06 removed 11 exchanges and events. Both approvals, review and revision summaries retained
+PASSED
+leak check DB/checkpoints/HTTP/process logs: 0
+
+tests/test_s4_http.py::test_offline_guards_privacy_and_role_401 Traversal, .env*, .ssh, secrets, user exclusion denied. Strict offline rejects remote target, remote contract, CLI/MCP, forwarding and cloud profiles. D2 preview only.
+Strict whitebox disabled, invalid proxy ignored. 3 expected anonymous 401 PASSED, 2 unexpected 401 stop only normal_user, admin 3 PASSED
+PASSED
+leak check DB/checkpoints/HTTP/process logs: 0
+
+tests/test_s4_http.py::test_process_crash_reconcile_each_write_before_purge[CANCELLED] CANCELLED 2 DELETE received, 0 replays after restart, OP21/22 2 UNKNOWN_OUTCOME, OP23 exception denied, purge skipped at 0/2 and 1/2, done at 2/2
+PASSED
+leak check DB/checkpoints/HTTP/process logs: 0
+
+tests/test_s4_http.py::test_process_crash_reconcile_each_write_before_purge[FAILED] FAILED 2 DELETE received, 0 replays after restart, OP21/22 2 UNKNOWN_OUTCOME, OP23 exception denied, purge skipped at 0/2 and 1/2, done at 2/2
+PASSED
+leak check DB/checkpoints/HTTP/process logs: 0
+
+tests/test_schema.py::test_migration PASSED
+
+============================== warnings summary ===============================
+.venv\Lib\site-packages\fastapi\telemetry\_api.py:10
+  [workspace]\backend\.venv\Lib\site-packages\fastapi\telemetry\_api.py:10: DeprecationWarning: The opentelemetry._logs module is deprecated since version 1.46.0 and will be removed in a future release. Use opentelemetry.logs instead.
+    from opentelemetry._logs import Logger, LoggerProvider, SeverityNumber
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================== 117 passed, 1 warning in 91.00s (0:01:30) ==================
+exit_code=0
