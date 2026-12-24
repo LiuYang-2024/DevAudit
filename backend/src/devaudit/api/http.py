@@ -1,0 +1,264 @@
+import asyncio
+import json
+import re
+import secrets
+from threading import Lock
+
+from fastapi import FastAPI, Request
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
+from starlette.concurrency import run_in_threadpool
+
+from devaudit.application.base import SafeErrors
+from devaudit.application.schema import (
+    Cancel,
+    Config,
+    Filter,
+    Page,
+    Probe,
+    Profile,
+    Review,
+    Secret,
+)
+from devaudit.domain.safety import Problem, canonical, require
+
+PREFIX = "/api/v1"
+ROUTES = {
+    1: ("GET", "/projects"),
+    2: ("POST", "/projects"),
+    3: ("GET", "/projects/{project_id}"),
+    4: ("PUT", "/projects/{project_id}/inputs"),
+    5: ("POST", "/projects/{project_id}/probe-openapi"),
+    6: ("POST", "/projects/{project_id}/probe-runtime"),
+    7: ("POST", "/secrets/session"),
+    8: ("GET", "/ai-profiles"),
+    9: ("POST", "/ai-profiles"),
+    10: ("PATCH", "/ai-profiles/{id}"),
+    11: ("DELETE", "/ai-profiles/{id}"),
+    15: ("POST", "/projects/{project_id}/batches"),
+    18: ("GET", "/batches/{batch_id}"),
+    19: ("GET", "/batches/{batch_id}/events"),
+    20: ("POST", "/batches/{batch_id}/cancel"),
+    21: ("GET", "/batches/{batch_id}/findings"),
+    22: ("GET", "/findings/{finding_id}"),
+    23: ("POST", "/findings/{finding_id}/review"),
+}
+BODY = {
+    2: Config,
+    4: Config,
+    5: Probe,
+    7: Secret,
+    9: Profile,
+    10: dict,
+    20: Cancel,
+    23: Review,
+}
+ID = re.compile(r"[A-Za-z0-9_-]{1,160}")
+AUTH = ("LOCAL_AUTH_REQUIRED", 401, "请重新认证")
+ORIGIN = ("ORIGIN_DENIED", 403, "来源未授权")
+MISSING = {"code": "NOT_FOUND", "message": "资源不可见"}
+
+
+def same(left, right):
+    return bool(
+        left and right and secrets.compare_digest(left.encode(), right.encode())
+    )
+
+
+class Gate:
+    def __init__(self, port, token, code):
+        self.hosts = {f"{name}:{port}" for name in ["127.0.0.1", "localhost", "[::1]"]}
+        self.token = token
+        self.code = code
+        self.session = None
+        self.lock = Lock()
+
+    def authenticate(self, r):
+        h = r.headers
+        host = h.get("host", "").lower()
+        require(host in self.hosts and len(h.getlist("host")) == 1, *ORIGIN)
+        if r.method == "GET" and r.url.path == "/" and "code" in r.query_params:
+            with self.lock:
+                require(same(r.query_params["code"], self.code), *AUTH)
+                self.code = None
+                self.session = secrets.token_urlsafe(32)
+                r.app.state.service.cleaner.remember(self.session)
+                response = RedirectResponse("/", 303)
+                response.set_cookie(
+                    "devaudit_session", self.session, httponly=True, samesite="strict"
+                )
+                return response
+        cookie = r.cookies.get("devaudit_session")
+        if "x-devaudit-token" in h:
+            require(
+                not cookie
+                and len(h.getlist("x-devaudit-token")) == 1
+                and same(h["x-devaudit-token"], self.token),
+                *AUTH,
+            )
+            require("origin" not in h or h["origin"] == "http://" + host, *ORIGIN)
+        else:
+            require(same(cookie, self.session), *AUTH)
+            if r.method != "GET":
+                require(h.getlist("origin") == ["http://" + host], *ORIGIN)
+
+
+def unique(pairs):
+    require(len(dict(pairs)) == len(pairs))
+    return dict(pairs)
+
+
+def input_for(op, raw, request):
+    if op not in BODY:
+        require(not raw)
+        return None
+    if not raw and op == 5:
+        return Probe()
+    require(
+        raw
+        and request.headers.get("content-type", "").split(";")[0].lower()
+        == "application/json"
+    )
+    value = json.loads(raw.decode(), object_pairs_hook=unique)
+    require(isinstance(value, dict))
+    inspect = value.copy()
+    if op == 7:
+        inspect.pop("value", None)
+    if op not in (2, 4):
+        require(request.app.state.service.cleaner.clean(inspect) == inspect)
+    return value if op == 10 else BODY[op].model_validate(value)
+
+
+def parse_query(op, r):
+    params = unique(r.query_params.multi_items())
+    if op in (1, 8, 21):
+        for key in ("page", "page_size"):
+            if key in params:
+                require(re.fullmatch("[0-9]{1,12}", params[key]))
+                params[key] = int(params[key])
+        return (Filter if op == 1 else Page).model_validate(params)
+    require(not params)
+
+
+def perform(s, op, rid, key, data, query):
+    if op in {1, 3, 8, 18, 21, 22}:
+        return s.read(op, rid, query)
+    if op in {2, 4}:
+        return s.save(data.model_dump(), key, rid)
+    if op in {5, 6}:
+        return s.probe(rid, data.source if op == 5 else "runtime_service")
+    if op == 7:
+        return s.secret(data)
+    if op in {9, 10}:
+        return s.save_profile(data.model_dump() if op == 9 else data, key, rid)
+    if op == 11:
+        return s.delete_profile(rid)
+    if op == 15:
+        return s.start(rid, key)
+    if op == 20:
+        return s.cancel(rid, key, data)
+    if op == 23:
+        return s.review(rid, key, data)
+    raise Problem()
+
+
+async def stream(s, rid, last):
+    require(last is None or re.fullmatch("[0-9]{1,20}", last))
+    initial = await run_in_threadpool(s.events, rid, int(last) if last else None)
+
+    async def generate():
+        events, finished = initial
+        cursor = None if last is None else int(last)
+        ticks = 0
+        while True:
+            for cursor, kind, body in events:
+                yield f"id: {cursor}\nevent: {kind}\ndata: {canonical(s.cleaner.clean(body))}\n\n"
+            if finished:
+                break
+            ticks += 1
+            if ticks % 40 == 0:
+                yield ": heartbeat\n\n"
+            await asyncio.sleep(0.25)
+            events, finished = await run_in_threadpool(s.events, rid, cursor)
+
+    return StreamingResponse(
+        generate(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"}
+    )
+
+
+def endpoint(op):
+    async def handle(request: Request):
+        s = request.app.state.service
+        rid = next(iter(request.path_params.values()), None)
+        key = request.headers.get("idempotency-key")
+        require(not rid or ID.fullmatch(rid))
+        if op in (2, 9, 15, 20, 23):
+            require(
+                len(request.headers.getlist("idempotency-key")) == 1
+                and key
+                and ID.fullmatch(key)
+                and s.cleaner.clean(key) == key
+            )
+        query = parse_query(op, request)
+        raw = bytearray()
+        async for chunk in request.stream():
+            require(len(raw) + len(chunk) <= 262144)
+            raw.extend(chunk)
+        data = input_for(op, raw, request)
+        if op == 19:
+            return await stream(s, rid, request.headers.get("last-event-id"))
+        result = await run_in_threadpool(perform, s, op, rid, key, data, query)
+        return JSONResponse(
+            s.cleaner.clean(result),
+            status_code={2: 201, 9: 201, 15: 202, 20: 202}.get(op, 200),
+        )
+
+    return handle
+
+
+def create_api(service, port, token, code, lifespan=None):
+    gate = Gate(port, token, code)
+    service.cleaner.remember(token, code)
+    app = FastAPI(
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+        redirect_slashes=False,
+        lifespan=lifespan,
+    )
+    app.state.service = service
+
+    @app.middleware("http")
+    async def local(request: Request, call_next):
+        try:
+            with SafeErrors():
+                response = gate.authenticate(request) or await call_next(request)
+            if response.status_code in (404, 405):
+                response = JSONResponse(MISSING, 404)
+        except Problem as exc:
+            response = JSONResponse(service.cleaner.clean(exc.body), exc.status)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    for op, (method, path) in ROUTES.items():
+        app.add_api_route(
+            PREFIX + path, endpoint(op), methods=[method], name=f"OP-{op:02}"
+        )
+
+    @app.get("/{path:path}")
+    async def navigation(path: str, request: Request):
+        if path.split("/")[0] == "api" or "text/html" not in request.headers.get(
+            "accept", ""
+        ):
+            return JSONResponse(MISSING, 404)
+        return HTMLResponse(
+            "<!doctype html><meta charset=utf-8><title>DevAudit</title><h1>DevAudit</h1><p>本地审查服务已启动。</p>"
+        )
+
+    return app

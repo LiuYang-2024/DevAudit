@@ -1,0 +1,3 @@
+require_security: true
+require_role: true
+require_explicit_403: true

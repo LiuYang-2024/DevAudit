@@ -1,0 +1,91 @@
+pytest -v
+============================= test session starts =============================
+platform win32 -- Python 3.13.11, pytest-9.2.0, pluggy-1.7.0 -- <backend>\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: <backend>
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0
+collecting ... collected 68 items
+
+tests/test_api.py::test_gate_and_spa PASSED                              [  1%]
+tests/test_api.py::test_strict_requests[patch0] PASSED                   [  2%]
+tests/test_api.py::test_strict_requests[patch1] PASSED                   [  4%]
+tests/test_api.py::test_strict_requests[patch2] PASSED                   [  5%]
+tests/test_api.py::test_strict_requests[patch3] PASSED                   [  7%]
+tests/test_api.py::test_strict_requests[patch4] PASSED                   [  8%]
+tests/test_api.py::test_strict_requests[patch5] PASSED                   [ 10%]
+tests/test_api.py::test_strict_requests[patch6] PASSED                   [ 11%]
+tests/test_api.py::test_strict_requests[patch7] PASSED                   [ 13%]
+tests/test_api.py::test_strict_requests[patch8] PASSED                   [ 14%]
+tests/test_api.py::test_strict_requests[patch9] PASSED                   [ 16%]
+tests/test_api.py::test_keys_alias_dual_version_filter PASSED            [ 17%]
+tests/test_api.py::test_models_and_reauth PASSED                         [ 19%]
+tests/test_api.py::test_d3_frozen_binding_and_role_isolation PASSED      [ 20%]
+tests/test_api.py::test_canary_all_s1_outputs PASSED                     [ 22%]
+tests/test_batches.py::test_single_active_and_concurrent_replay PASSED   [ 23%]
+tests/test_batches.py::test_sse_replay_and_cursor PASSED                 [ 25%]
+tests/test_batches.py::test_cancel_then_late_scan PASSED                 [ 26%]
+tests/test_batches.py::test_report_cancel_mutual_exclusion PASSED        [ 27%]
+tests/test_batches.py::test_review_revision_and_raw_counts PASSED        [ 29%]
+tests/test_batches.py::test_unknown_write_no_retry_reconciliation[True] PASSED [ 30%]
+tests/test_batches.py::test_unknown_write_no_retry_reconciliation[False] PASSED [ 32%]
+tests/test_batches.py::test_readonly_export_intersection PASSED          [ 33%]
+tests/test_batches.py::test_ready_unknown_review_revision PASSED         [ 35%]
+tests/test_domain.py::test_independent_build[None-None-None-user_declared_only] PASSED [ 36%]
+tests/test_domain.py::test_independent_build[a-None-None-unverifiable] PASSED [ 38%]
+tests/test_domain.py::test_independent_build[a-a-True-unverifiable] PASSED [ 39%]
+tests/test_domain.py::test_independent_build[a-b-True-mismatch_detected] PASSED [ 41%]
+tests/test_domain.py::test_independent_build[a-a-False-verified_match] PASSED [ 42%]
+tests/test_domain.py::test_guard_dimensions PASSED                       [ 44%]
+tests/test_domain.py::test_proposal_cannot_set_verdict PASSED            [ 45%]
+tests/test_domain.py::test_policy_and_response_precedence PASSED         [ 47%]
+tests/test_domain.py::test_priority_and_review_cutoff PASSED             [ 48%]
+tests/test_domain.py::test_samples PASSED                                [ 50%]
+tests/test_domain.py::test_scoring_non_circularity_and_dedup PASSED      [ 51%]
+tests/test_domain.py::test_no_rules_no_contract_failure PASSED           [ 52%]
+tests/test_domain.py::test_cli_exit_codes PASSED                         [ 54%]
+tests/test_domain.py::test_sanitizer PASSED                              [ 55%]
+tests/test_inputs.py::test_forced_exclusions[.env.test] PASSED           [ 57%]
+tests/test_inputs.py::test_forced_exclusions[sub/.ENVrc] PASSED          [ 58%]
+tests/test_inputs.py::test_forced_exclusions[private.PEM] PASSED         [ 60%]
+tests/test_inputs.py::test_forced_exclusions[secrets/a] PASSED           [ 61%]
+tests/test_inputs.py::test_forced_exclusions[credentials/config] PASSED  [ 63%]
+tests/test_inputs.py::test_forced_exclusions[.aws/config] PASSED         [ 64%]
+tests/test_inputs.py::test_forced_exclusions[.ssh/id_rsa] PASSED         [ 66%]
+tests/test_inputs.py::test_forced_exclusions[AppData/Local/test] PASSED  [ 67%]
+tests/test_inputs.py::test_forced_exclusions[a.key] PASSED               [ 69%]
+tests/test_inputs.py::test_forced_exclusions[cert.pfx] PASSED            [ 70%]
+tests/test_inputs.py::test_forced_exclusions[.git/config] PASSED         [ 72%]
+tests/test_inputs.py::test_escape_and_link_recheck PASSED                [ 73%]
+tests/test_inputs.py::test_local_only[http://169.254.169.254] PASSED     [ 75%]
+tests/test_inputs.py::test_local_only[http://127.1] PASSED               [ 76%]
+tests/test_inputs.py::test_local_only[http://127.0.0.1.example] PASSED   [ 77%]
+tests/test_inputs.py::test_local_only[http://user@localhost] PASSED      [ 79%]
+tests/test_inputs.py::test_local_only[http://localhost?token=x] PASSED   [ 80%]
+tests/test_inputs.py::test_local_only[file:///foo] PASSED                [ 82%]
+tests/test_inputs.py::test_local_only[https://[::1]#bad] PASSED          [ 83%]
+tests/test_inputs.py::test_local_only[http://127.0.0.1:0] PASSED         [ 85%]
+tests/test_inputs.py::test_no_unsafe_yaml_and_local_refs PASSED          [ 86%]
+tests/test_inputs.py::test_independent_probes_and_cache_invalidation[-verified_match] PASSED [ 88%]
+tests/test_inputs.py::test_independent_probes_and_cache_invalidation[/different-mismatch_detected] PASSED [ 89%]
+tests/test_inputs.py::test_independent_probes_and_cache_invalidation[/partial-unverifiable] PASSED [ 91%]
+tests/test_inputs.py::test_matching_urls_never_self_attest PASSED        [ 92%]
+tests/test_inputs.py::test_redirect_and_static_no_traffic PASSED         [ 94%]
+tests/test_inputs.py::test_ast_import_free_prefix_and_cycles PASSED      [ 95%]
+tests/test_inputs.py::test_drift_before_scan_fails_closed PASSED         [ 97%]
+tests/test_live.py::test_live_loopback_process PASSED                    [ 98%]
+tests/test_schema.py::test_migration PASSED                              [100%]
+
+============================== warnings summary ===============================
+.venv\Lib\site-packages\fastapi\telemetry\_api.py:10
+  <backend>\.venv\Lib\site-packages\fastapi\telemetry\_api.py:10: DeprecationWarning: The opentelemetry._logs module is deprecated since version 1.46.0 and will be removed in a future release. Use opentelemetry.logs instead.
+    from opentelemetry._logs import Logger, LoggerProvider, SeverityNumber
+
+.venv\Lib\site-packages\fastapi\testclient.py:1
+  <backend>\.venv\Lib\site-packages\fastapi\testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================= 68 passed, 2 warnings in 9.96s ========================
+exit_code=0

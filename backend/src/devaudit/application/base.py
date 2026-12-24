@@ -1,0 +1,96 @@
+from contextlib import AbstractContextManager
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from devaudit.domain.safety import Problem, digest, require
+
+from .ports import Credentials, Inputs, Store
+
+
+class SafeErrors(AbstractContextManager):
+    """Never serialize third-party diagnostics, SQL parameters or source excerpts."""
+
+    def __exit__(self, exc_type, error, traceback):
+        if not isinstance(error, Exception) or isinstance(error, Problem):
+            return False
+        if isinstance(error, (ValueError, RecursionError)):
+            raise Problem() from None
+        raise Problem("INTERNAL_ERROR", 500, "操作未完成") from None
+
+
+def now():
+    return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def uid():
+    return uuid4().hex
+
+
+def pick(record, fields):
+    return {field: record.get(field) for field in fields.split()}
+
+
+class Context:
+    def __init__(
+        self,
+        workspace,
+        store: Store,
+        inputs: Inputs,
+        vault: Credentials,
+        cleaner,
+        schedule,
+    ):
+        self.workspace = workspace
+        self.store = store
+        self.inputs = inputs
+        self.vault = vault
+        self.cleaner = cleaner
+        self.schedule = schedule
+
+    def project(self, tx, pid):
+        return tx.get("projects", workspace_id=self.workspace, id=pid)
+
+    def profile(self, tx, mid):
+        return tx.get("ai_profiles", workspace_id=self.workspace, id=mid)
+
+    def batch(self, tx, bid):
+        row = tx.get("audit_batches", id=bid)
+        self.project(tx, row["project_id"])
+        return row
+
+    def finding(self, tx, fid):
+        row = tx.get("findings", id=fid)
+        return row, self.batch(tx, row["batch_id"])
+
+    def replay(self, tx, op, resource, key, body):
+        records = tx.rows(
+            "idempotency_keys",
+            workspace_id=self.workspace,
+            op_id=op,
+            resource_id=resource,
+            key=key,
+        )
+        if records:
+            require(
+                records[0]["request_digest"] == digest(body),
+                "IDEMPOTENCY_CONFLICT",
+                409,
+                "幂等键已用于其他内容",
+            )
+            return records[0]["response_body_json"]
+
+    def receipt(self, tx, op, resource, key, body, result, bid=None):
+        tx.insert(
+            "idempotency_keys",
+            workspace_id=self.workspace,
+            id=uid(),
+            op_id=op,
+            resource_id=resource,
+            key=key,
+            request_digest=digest(body),
+            response_status={2: 201, 9: 201, 15: 202, 20: 202, 23: 200}[op],
+            response_body_json=result,
+            batch_id=bid,
+            created_at=now(),
+        )
+        return result
