@@ -1,0 +1,48 @@
+[importlinter]
+root_package = devaudit
+include_external_packages = True
+
+[importlinter:contract:eng01]
+name = ENG-01 inbound layers
+type = layers
+layers =
+    devaudit.api
+    devaudit.application
+    devaudit.domain
+
+[importlinter:contract:db]
+name = ENG-01 no adapter reachability
+type = forbidden
+source_modules =
+    devaudit.api
+    devaudit.application
+    devaudit.domain
+forbidden_modules =
+    devaudit.infrastructure
+    devaudit.infrastructure.db
+allow_indirect_imports = False
+
+[importlinter:contract:pure]
+name = ENG-01 pure domain
+type = forbidden
+source_modules =
+    devaudit.domain
+forbidden_modules =
+    fastapi
+    pydantic
+    starlette
+    sqlalchemy
+    sqlite3
+    alembic
+    httpx
+    requests
+    socket
+    subprocess
+    pathlib
+    os
+    io
+    urllib
+    yaml
+    logging
+    langgraph
+    uvicorn

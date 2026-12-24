@@ -1,0 +1,55 @@
+openapi: 3.1.0
+info: {title: Teaching reports, version: v1}
+components:
+  securitySchemes:
+    Demo: {type: apiKey, in: header, name: X-Demo-Role}
+  parameters:
+    Report:
+      name: report_id
+      in: path
+      required: true
+      schema: {type: string}
+security: [{Demo: []}]
+paths:
+  /health:
+    get:
+      security: []
+      responses: {'200': {description: OK}}
+  /public/notices:
+    get:
+      security: []
+      responses: {'200': {description: Public}}
+  /reports:
+    get:
+      description: normal_user and admin
+      responses:
+        '200':
+          description: List
+          content:
+            application/json:
+              schema: {type: array, items: {type: object, properties: {created_at: {type: string}}}}
+        '403': {description: Denied}
+  /reports/export:
+    get:
+      description: Export reports
+      responses:
+        '200': {description: Report list}
+        4XX: {description: Client error}
+  /admin/audit-logs:
+    get:
+      description: admin
+      responses: {'200': {description: Audit log}, '403': {description: Denied}}
+  /reports/{report_id}/summary:
+    parameters: [{$ref: '#/components/parameters/Report'}]
+    get:
+      description: admin
+      responses: {'200': {description: Summary}, '403': {description: Denied}}
+  /reports/{report_id}:
+    delete:
+      parameters: [{$ref: '#/components/parameters/Report'}]
+      description: admin
+      responses: {'200': {description: Removed}, '403': {description: Denied}}
+  /admin/stats:
+    get:
+      description: admin
+      responses: {'200': {description: Aggregate}, '403': {description: Denied}}

@@ -1,0 +1,99 @@
+[
+    {
+        "id":  "CP-01",
+        "req_id":  "REQ-003",
+        "check":  "contract",
+        "operation":  "GET /reports/export",
+        "verdict":  "fail_confirmed",
+        "category":  "doc_missing",
+        "location":  "GET /reports/export"
+    },
+    {
+        "id":  "CP-02",
+        "req_id":  "REQ-003",
+        "check":  "access",
+        "operation":  "GET /reports/export",
+        "verdict":  "needs_human_review",
+        "category":  "impl_defect",
+        "location":  "api/report.py",
+        "symbol":  "export_report",
+        "lines":  [
+                      24,
+                      25
+                  ]
+    },
+    {
+        "id":  "CP-03",
+        "req_id":  "REQ-003",
+        "check":  "history",
+        "operation":  "GET /reports/export",
+        "verdict":  "insufficient_evidence",
+        "category":  "test_insufficient",
+        "location":  "./tests/test_report.md#TC-05"
+    },
+    {
+        "id":  "CP-06",
+        "req_id":  "REQ-005",
+        "check":  "access",
+        "operation":  "GET /admin/audit-logs",
+        "verdict":  "needs_human_review",
+        "category":  "verified_ok",
+        "location":  "api/audit.py",
+        "symbol":  "audit_logs",
+        "lines":  [
+                      5,
+                      6
+                  ]
+    },
+    {
+        "id":  "CP-07",
+        "req_id":  "REQ-006",
+        "check":  "access",
+        "operation":  "GET /reports/{report_id}/summary",
+        "verdict":  "needs_human_review",
+        "category":  "verified_ok",
+        "location":  "api/report.py",
+        "symbol":  "summary",
+        "lines":  [
+                      28,
+                      29
+                  ]
+    },
+    {
+        "id":  "CP-08a",
+        "req_id":  "REQ-001",
+        "check":  "access",
+        "operation":  "GET /health",
+        "verdict":  "pass",
+        "category":  "verified_ok",
+        "location":  "api/system.py",
+        "symbol":  "health",
+        "lines":  [
+                      5,
+                      6
+                  ]
+    },
+    {
+        "id":  "CP-08b",
+        "req_id":  "REQ-001",
+        "check":  "access",
+        "operation":  "GET /public/notices",
+        "verdict":  "pass",
+        "category":  "verified_ok",
+        "location":  "api/notice.py",
+        "symbol":  "notices",
+        "lines":  [
+                      5,
+                      6
+                  ]
+    },
+    {
+        "id":  "CP-10",
+        "req_id":  "REQ-010",
+        "check":  "scope",
+        "operation":  "CSV",
+        "verdict":  "insufficient_evidence",
+        "category":  "unverified",
+        "location":  null
+    }
+]

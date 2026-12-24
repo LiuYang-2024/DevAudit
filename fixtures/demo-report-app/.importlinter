@@ -1,0 +1,10 @@
+[importlinter]
+root_package = src
+
+[importlinter:contract:norm]
+name = Demo layers
+type = layers
+layers =
+    src.api
+    src.service
+    src.repo

@@ -1,0 +1,287 @@
+from collections import Counter
+
+from devaudit.domain.safety import conflict, require
+from devaudit.domain.verdict import VERDICTS, delivery
+
+from .base import now, pick, uid
+from .projects import Projects
+
+
+def summary(row):
+    return dict(
+        case_id=row["test_case_id"],
+        **pick(
+            row,
+            "attempt_no role is_mutating exec_status actual_status duration_ms error_code",
+        ),
+    )
+
+
+def counts(tx, bid):
+    values = Counter(x["verdict"] for x in tx.rows("findings", batch_id=bid))
+    return {v: values[v] for v in VERDICTS}
+
+
+def finding_view(f):
+    return dict(
+        finding_id=f["id"],
+        **pick(
+            f,
+            "checkpoint_id req_id title category severity is_blocking verdict evidence_source evidence_scope location_ref path_valid symbol_aligned evidence_support evidence_verified next_action",
+        ),
+    )
+
+
+def reviews(tx, fid):
+    return [
+        pick(
+            x,
+            "finding_id attempt_id report_revision decision reason reviewer created_at",
+        )
+        for x in tx.rows("human_reviews", finding_id=fid)
+    ]
+
+
+def event(tx, b, kind, message):
+    payload = {
+        "batch_id": b["id"],
+        "status": b["status"],
+        "version": b["version"],
+        "message": message,
+    }
+    tx.insert(
+        "batch_events",
+        batch_id=b["id"],
+        event_type=kind,
+        payload_json=payload,
+        created_at=now(),
+    )
+
+
+def advance(tx, b, status, **fields):
+    changes = dict(status=status, version=b["version"] + 1, **fields)
+    tx.update("audit_batches", pick(b, "id status version cancel_requested"), **changes)
+    b.update(changes)
+    kind = "terminal" if status in ("REPORT_READY", "FAILED", "CANCELLED") else "stage"
+    event(
+        tx,
+        b,
+        kind,
+        "已请求取消" if b["cancel_requested"] and status != "CANCELLED" else status,
+    )
+
+
+def attempts(tx, bid):
+    return sorted(
+        tx.rows("execution_attempts", batch_id=bid),
+        key=lambda a: (a["test_case_id"], a["attempt_no"]),
+    )
+
+
+class Reports(Projects):
+    def detail(self, tx, fid):
+        f, b = self.finding(tx, fid)
+        payload = f["evidence_payload_json"]
+        cases = {
+            x["id"]
+            for x in tx.rows(
+                "test_cases", batch_id=b["id"], source_ref=f["checkpoint_id"]
+            )
+        }
+        linked = [
+            x
+            for x in attempts(tx, b["id"])
+            if (
+                x["id"] == payload["attempt_id"]
+                if payload.get("attempt_id")
+                else x["test_case_id"] in cases
+            )
+        ]
+        exchange = None
+        if linked:
+            last = linked[-1]
+            exchange = {
+                "attempt_id": last["id"],
+                "request": last["sanitized_request_json"],
+                "response": last["sanitized_response_json"],
+                "assertions": last["assertion_details_json"],
+            }
+        return (
+            finding_view(f)
+            | pick(payload, "requirement diff code_location")
+            | {
+                "exchange": exchange,
+                "attempts_summary": list(map(summary, linked)),
+                "reviews": reviews(tx, fid),
+                "attempt_id": payload.get("attempt_id"),
+            }
+        )
+
+    def publish(self, tx, b):
+        conflict(
+            not b["cancel_requested"]
+            and b["status"] in ("REPORT_GENERATING", "REPORT_READY")
+        )
+        bid = b["id"]
+        rev = b["report_revision"] + 1
+        entries = list(map(finding_view, tx.rows("findings", batch_id=bid)))
+        history = [
+            r
+            for f in entries
+            for r in reviews(tx, f["finding_id"])
+            if r["report_revision"] and r["report_revision"] <= rev
+        ]
+        latest = {
+            r["finding_id"]: r
+            for r in sorted(history, key=lambda x: x["report_revision"])
+        }
+        consistency = pick(
+            b["build_manifest_json"], "build_consistency contract_consistency"
+        )
+        dynamic = b["execution_scope"] == "dynamic"
+        records = attempts(tx, bid)
+        last = {a["test_case_id"]: a["exec_status"] for a in records}
+        cases = tx.rows("test_cases", batch_id=bid)
+        untested = [] if dynamic else ["仅静态核对，未验证运行行为"]
+        untested.extend(
+            x["id"]
+            for x in cases
+            if last.get(x["id"]) not in {"PASSED", "ASSERTION_FAILED", "PASSED_CUSTOM"}
+        )
+        advice, reasons = delivery(
+            entries,
+            history,
+            rev,
+            *consistency.values(),
+            strong=b["input_snapshot_json"]["strong_build_check"],
+            dynamic=dynamic,
+            untested=bool(untested),
+            all_executed=bool(cases)
+            and all(last.get(c["id"]) == "PASSED" for c in cases),
+        )
+        report = dict(
+            batch_id=bid,
+            report_revision=rev,
+            delivery_recommendation=advice,
+            delivery_reasons=reasons,
+            **consistency,
+            execution_scope=b["execution_scope"],
+            strict_offline=b["strict_offline_snapshot"],
+            requirements=len(
+                set((b["scan_index_json"] or {}).get("requirements", []))
+                | {f["req_id"] for f in entries if f["req_id"]}
+            ),
+            checkpoints=len({f["checkpoint_id"] for f in entries}),
+            findings=len(entries),
+            cases=len(cases),
+            counts=counts(tx, bid),
+            by_status=dict(Counter(last.values())),
+            case_attempts_summary=list(map(summary, records)),
+            untested=untested,
+            exceptions=[
+                r for r in latest.values() if r["decision"] == "approve_exception"
+            ],
+            entries=entries,
+            reviews=history,
+        )
+        report = self.cleaner.clean(report)
+        tx.insert(
+            "report_snapshots",
+            id=uid(),
+            batch_id=bid,
+            report_revision=rev,
+            report_json=report,
+            created_at=now(),
+        )
+        conflict(
+            tx.get("report_snapshots", batch_id=bid, report_revision=rev)["report_json"]
+            == report
+        )
+        advance(
+            tx,
+            b,
+            "REPORT_READY",
+            report_revision=rev,
+            delivery_recommendation=advice,
+            delivery_reason_json=reasons,
+            finished_at=b["finished_at"] or now(),
+        )
+        return pick(report, "report_revision delivery_recommendation")
+
+    def review(self, fid, key, request):
+        body = request.model_dump()
+        with self.store.transaction(True) as tx:
+            f, b = self.finding(tx, fid)
+            if replay := self.replay(tx, 23, fid, key, body):
+                return replay
+            decision = request.decision
+            resolve = decision == "resolve_unknown_outcome"
+            attempt = f["evidence_payload_json"].get("attempt_id")
+            ready = b["status"] == "REPORT_READY"
+            if ready:
+                require(
+                    request.expected_report_revision
+                    and request.expected_version is None
+                )
+                require(
+                    request.expected_report_revision == b["report_revision"],
+                    "BATCH_VERSION_CONFLICT",
+                    409,
+                    "报告已有新修订",
+                )
+            else:
+                conflict(b["status"] in {"FAILED", "CANCELLED"} and resolve)
+                require(
+                    request.expected_version
+                    and request.expected_report_revision is None
+                )
+                require(
+                    request.expected_version == b["version"],
+                    "BATCH_VERSION_CONFLICT",
+                    409,
+                )
+            if resolve or attempt:
+                conflict(resolve and attempt == request.attempt_id)
+                conflict(
+                    tx.rows(
+                        "execution_attempts",
+                        batch_id=b["id"],
+                        id=attempt,
+                        is_mutating=True,
+                        exec_status="UNKNOWN_OUTCOME",
+                        test_case_id=f["evidence_payload_json"].get("test_case_id"),
+                    )
+                )
+                conflict(
+                    not tx.rows("human_reviews", attempt_id=attempt, decision=decision)
+                )
+            if decision == "approve_exception":
+                prior = reviews(tx, fid)
+                if prior:
+                    conflict(
+                        prior[-1]["decision"] in {"confirm_defect", "approve_exception"}
+                    )
+                else:
+                    conflict(f["verdict"] == "fail_confirmed")
+            tx.insert(
+                "human_reviews",
+                id=uid(),
+                finding_id=fid,
+                attempt_id=request.attempt_id,
+                decision=decision,
+                reason=request.reason,
+                reviewer="local_admin",
+                promote_to_memory=False,
+                created_at=now(),
+                report_revision=b["report_revision"] + 1 if ready else None,
+            )
+            result = (
+                self.publish(tx, b)
+                if ready
+                else {
+                    "report_revision": None,
+                    "resolved_attempt_id": attempt,
+                    "batch_status": b["status"],
+                }
+            )
+            return self.receipt(tx, 23, fid, key, body, result, b["id"])
