@@ -1,0 +1,271 @@
+import type * as T from './types.ts'
+
+export interface Problem {
+  code: string
+  message: string
+  scope?: 'ai' | 'target'
+  roles?: string[]
+  suggestion?: string
+}
+export class ApiError extends Error {
+  status: number
+  problem: Problem
+  constructor(status: number, problem: Problem) {
+    super(problem.message)
+    this.problem = problem
+    this.status = status
+  }
+}
+const remedies: Record<string, string> = {
+  LOCAL_AUTH_REQUIRED: '从本机启动入口重新兑换会话。',
+  ORIGIN_DENIED: '来源未授权，已停止操作。',
+  NOT_FOUND: '资源不可见。',
+  INVALID_INPUT: '请核对必填字段和填写格式。',
+  STRICT_OFFLINE_CONFLICT: '请改用回环服务、本地文件或纯规则，然后重新保存。',
+  UNSAFE_PATH_OR_SSRF_BLOCKED: '请检查授权根相对路径和服务地址，禁止敏感目录、元数据地址或跳转。',
+  PROJECT_POLICY_VIOLATION: '请移除策略禁止项，确认不能越过项目策略。',
+  MUTATING_CONFIRM_REQUIRED: '请返回计划重新核对并确认写操作。',
+  SECRET_REAUTH_REQUIRED: '请补填缺失的会话凭证。',
+  PLAN_MODIFIED: '计划已更新，请刷新批次和计划并重新核对。',
+  BATCH_VERSION_CONFLICT: '版本已变化，请刷新批次和相关详情，重新确认。',
+  PAYLOAD_DIGEST_MISMATCH: '接收方或内容已变化，请重新预览并手动决定。',
+  STATE_CONFLICT: '当前阶段不允许此操作，请刷新状态。',
+  IDEMPOTENCY_CONFLICT: '请求与已有意图冲突，请先刷新核对，再发起新操作。',
+  UPSTREAM_TIMEOUT: '服务超时，请先核对状态，切勿重复提交。',
+  INTERNAL_ERROR: '本机服务异常，请先刷新并核对状态。',
+}
+export function explain(e: unknown) {
+  if (!(e instanceof ApiError)) return '未能读取本机服务响应，请检查连接并刷新核对状态。'
+  const { code, message, suggestion, roles } = e.problem
+  if (e.status === 404) return remedies.NOT_FOUND
+  return [
+    ...new Set([
+      message,
+      remedies[code],
+      suggestion,
+      roles?.length ? '缺失角色 ' + roles.join('、') : '',
+    ]),
+  ]
+    .filter(Boolean)
+    .join(' ')
+}
+
+// One instance per logical action. Keep a failed request's key until the
+// caller changes intent, receives success or explicitly discards the action.
+export class Intent {
+  private signature?: string
+  private key?: string
+  for(method: string, path: string, body?: unknown) {
+    const next = JSON.stringify([method, path, body], (_, v) =>
+      v && typeof v === 'object' && !Array.isArray(v)
+        ? Object.fromEntries(
+            Object.keys(v)
+              .sort()
+              .map((k) => [k, v[k]]),
+          )
+        : v,
+    )
+    if (this.signature !== next || !this.key) {
+      this.signature = next
+      this.key = crypto.randomUUID()
+    }
+    return this.key
+  }
+  reset() {
+    this.signature = undefined
+    this.key = undefined
+  }
+}
+
+const session = new AbortController()
+export const authSignal = session.signal
+interface Options {
+  method?: 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  body?: unknown
+  intent?: Intent
+  query?: object
+  signal?: AbortSignal
+  accept?: string
+  lastId?: number
+}
+async function request(path: string, options: Options = {}) {
+  authSignal.throwIfAborted()
+  const { method = 'GET', body, query, signal, accept = 'application/json', lastId, intent } = options
+  const params = new URLSearchParams()
+  for (const [key, val] of Object.entries(query ?? {}))
+    if (val !== undefined && val !== '') params.set(key, String(val))
+  const headers = new Headers({ Accept: accept })
+  if (method !== 'GET') headers.set('Content-Type', 'application/json')
+  if (intent) headers.set('Idempotency-Key', intent.for(method, path, body))
+  if (lastId !== undefined) headers.set('Last-Event-ID', String(lastId))
+  const response = await fetch('/api/v1' + path + (params.size ? '?' + params : ''), {
+    method,
+    headers,
+    body: JSON.stringify(body),
+    credentials: 'same-origin',
+    mode: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+    signal: signal ? AbortSignal.any([authSignal, signal]) : authSignal,
+  })
+  if (!response.ok) {
+    const status = response.status
+    if (status === 401 || status === 403) {
+      const code = status === 401 ? 'LOCAL_AUTH_REQUIRED' : 'ORIGIN_DENIED'
+      const error = new ApiError(status, { code, message: remedies[code] })
+      session.abort(error)
+      throw error
+    }
+    const problem = (await response.json().catch(() => null)) as Problem | null
+    throw new ApiError(
+      status,
+      problem?.code ? problem : { code: 'HTTP_ERROR', message: '本机请求失败 (' + status + ')' },
+    )
+  }
+  authSignal.throwIfAborted()
+  return response
+}
+async function json<R>(path: string, options: Options = {}): Promise<R> {
+  const result = (await (await request(path, options)).json()) as R
+  options.intent?.reset()
+  return result
+}
+function id(value: string) {
+  if (!/^[A-Za-z0-9_-]+$/.test(value))
+    throw new ApiError(400, { code: 'INVALID_INPUT', message: '资源标识无效' })
+  return value
+}
+const project = (p: string) => '/projects/' + id(p)
+const batch = (b: string) => '/batches/' + id(b)
+const model = (m: string) => '/ai-profiles/' + id(m)
+const finding = (f: string) => '/findings/' + id(f)
+const post = <R>(path: string, body?: unknown, intent?: Intent) =>
+  json<R>(path, { method: 'POST', body, intent })
+
+export const api = {
+  // OP-01..07
+  projects: (query: T.ProjectQuery = {}, signal?: AbortSignal) =>
+    json<T.Page<T.ProjectRow>>('/projects', { query, signal }),
+  createProject: (body: T.Config, intent: Intent) => post<T.Project>('/projects', body, intent),
+  project: (p: string, signal?: AbortSignal) => json<T.Project>(project(p), { signal }),
+  saveProject: (p: string, body: T.Config) =>
+    json<T.Project>(project(p) + '/inputs', { method: 'PUT', body }),
+  probeOpenapi: (p: string, source: T.ProbeSource = 'auto') =>
+    post<T.ContractProbe>(project(p) + '/probe-openapi', { source }),
+  probeRuntime: (p: string) => post<T.RuntimeProbe>(project(p) + '/probe-runtime'),
+  secret: (body: T.SecretInput) => post<T.Secret>('/secrets/session', body),
+  // OP-08..11, 13
+  profiles: (query: T.Paging = {}, signal?: AbortSignal) =>
+    json<T.Page<T.Profile>>('/ai-profiles', { query, signal }),
+  createProfile: (body: T.ProfileInput, intent: Intent) => post<T.Profile>('/ai-profiles', body, intent),
+  updateProfile: (m: string, body: Partial<T.ProfileInput>) =>
+    json<T.Profile>(model(m), { method: 'PATCH', body }),
+  deleteProfile: (m: string) => json<{ deleted: boolean }>(model(m), { method: 'DELETE' }),
+  check: (m: string, body: { project_id?: string; strict_offline?: boolean } = {}) =>
+    post<T.SelfCheck>(model(m) + '/self-check', body),
+  // OP-15..20
+  start: (p: string, intent: Intent) => post<T.Batch>(project(p) + '/batches', undefined, intent),
+  preview: (b: string, query: T.Paging & { include_payload?: boolean } = {}, signal?: AbortSignal) =>
+    json<T.Preview>(batch(b) + '/privacy-preview', { query, signal }),
+  downloadPreview: async (b: string) =>
+    (
+      await request(batch(b) + '/privacy-preview', { query: { include_payload: true, download: true } })
+    ).blob(),
+  consent: (b: string, body: T.Consent, intent: Intent) =>
+    post<T.Batch>(batch(b) + '/privacy-consent', body, intent),
+  batch: (b: string, signal?: AbortSignal) => json<T.BatchDetail>(batch(b), { signal }),
+  events,
+  cancel: (b: string, expected_version: number, intent: Intent) =>
+    post<Pick<T.Batch, 'batch_id' | 'cancel_requested' | 'version'>>(
+      batch(b) + '/cancel',
+      { expected_version },
+      intent,
+    ),
+  // OP-21..29
+  findings: (b: string, query: T.Paging = {}, signal?: AbortSignal) =>
+    json<T.Page<T.Finding>>(batch(b) + '/findings', { query, signal }),
+  evidence: (f: string, signal?: AbortSignal) => json<T.Evidence>(finding(f), { signal }),
+  review: (f: string, body: T.ReviewInput, intent: Intent) =>
+    post<T.ReviewResult>(finding(f) + '/review', body, intent),
+  plan: (b: string, signal?: AbortSignal) => json<T.Plan>(batch(b) + '/test-cases', { signal }),
+  savePlan: (b: string, body: T.PlanInput, intent: Intent) =>
+    json<T.Batch>(batch(b) + '/test-cases', { method: 'PUT', body, intent }),
+  resume: (b: string, body: T.Resume, intent: Intent) =>
+    post<T.Batch>(batch(b) + '/resume', body, intent),
+  downloadCases: async (b: string) =>
+    (await request(batch(b) + '/test-cases/export', { accept: 'application/zip' })).blob(),
+  report: (b: string, signal?: AbortSignal) => json<T.Report>(batch(b) + '/report', { signal }),
+  async downloadReport(b: string, format: 'html' | 'md', report_revision?: number) {
+    const response = await request(batch(b) + '/report/export', {
+      query: { format, report_revision },
+      accept: format === 'html' ? 'text/html' : 'text/markdown',
+    })
+    const revision = Number(response.headers.get('X-Report-Revision'))
+    if (
+      !Number.isSafeInteger(revision) ||
+      revision < 1 ||
+      (report_revision !== undefined && revision !== report_revision)
+    )
+      throw new ApiError(409, {
+        code: 'BATCH_VERSION_CONFLICT',
+        message: '报告修订号不符，已暂停下载。',
+      })
+    return {
+      revision,
+      blob: await response.blob(),
+      disposition: response.headers.get('Content-Disposition'),
+    }
+  },
+}
+
+// Caller reconciles OP-18 on disconnect before opening a fresh stream.
+async function* events(b: string, signal: AbortSignal, lastId?: number): AsyncGenerator<T.BatchEvent> {
+  const response = await request(batch(b) + '/events', { accept: 'text/event-stream', signal, lastId })
+  if (!response.body) throw Error('SSE')
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = '',
+    cursor = lastId ?? -1
+  try {
+    while (true) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      buffer += chunk.value
+      const frames = buffer.split(/\r?\n\r?\n/)
+      buffer = frames.pop()!
+      for (const frame of frames) {
+        const seq = frame.match(/^id: *(\d+)\s*$/m)
+        const event = frame.match(/^event: *(snapshot|stage|progress|warning|terminal)\s*$/m)?.[1] as
+          T.BatchEvent['event'] | undefined
+        if (!seq || !event) continue
+        const seq_id = Number(seq[1])
+        if (event !== 'snapshot' && seq_id <= cursor) continue
+        const data = JSON.parse(
+          frame
+            .split(/\r?\n/)
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => line.slice(5))
+            .join('\n'),
+        )
+        if (data.batch_id !== b) continue
+        cursor = seq_id
+        yield { ...data, event, seq_id }
+        if (event === 'terminal' || ['REPORT_READY', 'FAILED', 'CANCELLED'].includes(data.status)) return
+      }
+    }
+  } finally {
+    await reader.cancel()
+  }
+}
+
+export async function collect<Row>(
+  load: (q: T.Paging, signal: AbortSignal) => Promise<T.Page<Row>>,
+  signal: AbortSignal,
+) {
+  const rows: Row[] = []
+  for (let page = 1; ; page++) {
+    signal.throwIfAborted()
+    const result = await load({ page, page_size: 20 }, signal)
+    rows.push(...result.items)
+    if (!result.items.length || rows.length >= result.total) return rows
+  }
+}
