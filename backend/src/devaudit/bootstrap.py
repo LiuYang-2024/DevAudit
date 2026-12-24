@@ -12,14 +12,15 @@ from .infrastructure.vault import Vault
 from .infrastructure.workflow import Workflow
 
 
-def service_for(root, database, schedule, threshold=2):
+def service_for(root, database, schedule, threshold=2, *, initialize=True):
     cleaner = Sanitizer()
     inputs = LocalInputs(root, cleaner)
     root = inputs.root
     database = Path(database)
-    database.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    migrate(database)
-    database.chmod(0o600)
+    if initialize:
+        database.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        migrate(database)
+        database.chmod(0o600)
     return Service(
         digest(str(root)),
         Store(database, cleaner),

@@ -2,11 +2,12 @@ import asyncio
 import json
 import re
 import secrets
+from pathlib import Path
 from threading import Lock
 
 from fastapi import FastAPI, Request
 from fastapi.responses import (
-    HTMLResponse,
+    FileResponse,
     JSONResponse,
     RedirectResponse,
     StreamingResponse,
@@ -35,6 +36,7 @@ from devaudit.domain.safety import Problem, canonical, require
 from .attachments import attachment
 
 PREFIX = "/api/v1"
+DIST = Path(__file__).resolve().parents[4] / "frontend" / "dist"
 ROUTES = {
     1: ("GET", "/projects"),
     2: ("POST", "/projects"),
@@ -121,7 +123,9 @@ class Gate:
                 and same(h["x-devaudit-token"], self.token),
                 *AUTH,
             )
-            require("origin" not in h or h["origin"] == "http://" + host, *ORIGIN)
+            require(
+                "origin" not in h or h.getlist("origin") == ["http://" + host], *ORIGIN
+            )
         else:
             require(same(cookie, self.session), *AUTH)
             if r.method != "GET":
@@ -294,12 +298,22 @@ def create_api(service, port, token, code, lifespan=None):
 
     @app.get("/{path:path}")
     async def navigation(path: str, request: Request):
-        if path.split("/")[0] == "api" or "text/html" not in request.headers.get(
-            "accept", ""
-        ):
+        if path.split("/")[0] == "api":
             return JSONResponse(MISSING, 404)
-        return HTMLResponse(
-            "<!doctype html><meta charset=utf-8><title>DevAudit</title><h1>DevAudit</h1><p>本地审查服务已启动。</p>"
-        )
+        if re.fullmatch(r"assets/[\w.-]+\.(?:css|js|woff2?|svg|png)", path):
+            file = DIST / path
+        elif (
+            "text/html" in request.headers.get("accept", "")
+            and path.split("/")[0] != "assets"
+            and "\\" not in path
+            and ".." not in path.split("/")
+            and ("." not in path.split("/")[-1] or path == "index.html")
+        ):
+            file = DIST / "index.html"
+        else:
+            return JSONResponse(MISSING, 404)
+        if not file.is_file() or not file.resolve().is_relative_to(DIST.resolve()):
+            return JSONResponse(MISSING, 404)
+        return FileResponse(file)
 
     return app

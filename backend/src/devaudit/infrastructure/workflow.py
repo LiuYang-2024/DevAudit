@@ -84,6 +84,12 @@ class Workflow:
         self.path = path
         self.locks = [Lock() for _ in range(64)]
 
+    def discard(self, thread_id):
+        with self.locks[hash(thread_id) % 64]:
+            if self.path.exists():
+                with SqliteSaver.from_conn_string(str(self.path)) as saver:
+                    saver.delete_thread(thread_id)
+
     def run(self, service, bid):
         with (
             self.locks[hash(bid) % 64],
