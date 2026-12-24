@@ -4,6 +4,7 @@ export interface Problem {
   code: string
   message: string
   scope?: 'ai' | 'target'
+  ai_profile_id?: string | null
   roles?: string[]
   suggestion?: string
 }
@@ -169,7 +170,9 @@ export const api = {
     json<T.Preview>(batch(b) + '/privacy-preview', { query, signal }),
   downloadPreview: async (b: string) =>
     (
-      await request(batch(b) + '/privacy-preview', { query: { include_payload: true, download: true } })
+      await request(batch(b) + '/privacy-preview', {
+        query: { include_payload: true, download: true },
+      })
     ).blob(),
   consent: (b: string, body: T.Consent, intent: Intent) =>
     post<T.Batch>(batch(b) + '/privacy-consent', body, intent),
@@ -200,8 +203,10 @@ export const api = {
       query: { format, report_revision },
       accept: format === 'html' ? 'text/html' : 'text/markdown',
     })
-    const revision = Number(response.headers.get('X-Report-Revision'))
+    const raw = response.headers.get('X-Report-Revision') ?? ''
+    const revision = Number(raw)
     if (
+      !/^[1-9]\d*$/.test(raw) ||
       !Number.isSafeInteger(revision) ||
       revision < 1 ||
       (report_revision !== undefined && revision !== report_revision)
@@ -220,11 +225,16 @@ export const api = {
 
 // Caller reconciles OP-18 on disconnect before opening a fresh stream.
 async function* events(b: string, signal: AbortSignal, lastId?: number): AsyncGenerator<T.BatchEvent> {
-  const response = await request(batch(b) + '/events', { accept: 'text/event-stream', signal, lastId })
+  const response = await request(batch(b) + '/events', {
+    accept: 'text/event-stream',
+    signal,
+    lastId,
+  })
   if (!response.body) throw Error('SSE')
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = '',
-    cursor = lastId ?? -1
+    cursor = lastId ?? -1,
+    first = true
   try {
     while (true) {
       const chunk = await reader.read()
@@ -238,7 +248,9 @@ async function* events(b: string, signal: AbortSignal, lastId?: number): AsyncGe
           T.BatchEvent['event'] | undefined
         if (!seq || !event) continue
         const seq_id = Number(seq[1])
-        if (event !== 'snapshot' && seq_id <= cursor) continue
+        // A new stream may reset a purged cursor once. Never rewind midstream.
+        if (!Number.isSafeInteger(seq_id) || (seq_id <= cursor && !(first && event === 'snapshot')))
+          continue
         const data = JSON.parse(
           frame
             .split(/\r?\n/)
@@ -247,6 +259,7 @@ async function* events(b: string, signal: AbortSignal, lastId?: number): AsyncGe
             .join('\n'),
         )
         if (data.batch_id !== b) continue
+        first = false
         cursor = seq_id
         yield { ...data, event, seq_id }
         if (event === 'terminal' || ['REPORT_READY', 'FAILED', 'CANCELLED'].includes(data.status)) return

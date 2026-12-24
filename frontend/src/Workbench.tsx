@@ -1,0 +1,406 @@
+import { useEffect, useRef, useState } from 'react'
+import { api, ApiError, Intent } from './api.ts'
+import { categories, delivery } from './domain.ts'
+import {
+  decisions,
+  readReport,
+  reviewBody,
+  stepFocus,
+  unknownWrites,
+  verdicts,
+} from './batchState.ts'
+import { Attempts, History, Pager, useSubmission, type Context } from './BatchUI.tsx'
+import type { Evidence, Finding, Review, Verdict } from './types.ts'
+import { focusField, Icon, Notice, Skeleton, useAction, useLoad } from './ui.tsx'
+
+export function Tags({ item: f }: { item: Finding }) {
+  const [tone, label] = verdicts[f.verdict]
+  return (
+    <span className="row">
+      <span className={'chip ' + tone}>{label}</span>
+      <span className="badge">{f.severity}</span>
+      <span className={'badge ' + (f.is_blocking ? 'fail' : '')}>
+        {f.is_blocking ? '阻断' : '非阻断'}
+      </span>
+    </span>
+  )
+}
+
+export function Workbench(ctx: Context) {
+  const [page, setPage] = useState(1)
+  const [filter, setFilter] = useState<Verdict>()
+  const [severity, setSeverity] = useState('')
+  const [blocking, setBlocking] = useState(false)
+  const [selected, select] = useState('')
+  const [reviewing, setReviewing] = useState(false)
+  const list = useRef<HTMLDivElement>(null)
+  const key = ctx.epoch + '-' + page
+  const rows = useLoad(
+    async (signal) => ({
+      key,
+      result: await api.findings(ctx.batch.batch_id, { page, page_size: 20 }, signal),
+    }),
+    key,
+  )
+  const result = rows.data?.key === key ? rows.data.result : undefined
+  const visible =
+    result?.items.filter(
+      (f) =>
+        (!filter || f.verdict === filter) &&
+        (!severity || f.severity === severity) &&
+        (!blocking || f.is_blocking),
+    ) ?? []
+  useEffect(() => {
+    function move(e: KeyboardEvent) {
+      if (
+        e.ctrlKey ||
+        e.altKey ||
+        e.metaKey ||
+        e.isComposing ||
+        !(e.target instanceof HTMLElement) ||
+        !list.current ||
+        e.defaultPrevented
+      )
+        return
+      const items = Array.from(
+        list.current.querySelectorAll<HTMLButtonElement>('button[data-finding]'),
+      )
+      const index = stepFocus(
+        e.key.toLowerCase(),
+        items.indexOf(e.target as HTMLButtonElement),
+        items.length,
+        !!e.target.closest('input,textarea,select,[contenteditable],dialog'),
+      )
+      if (index !== null) {
+        e.preventDefault()
+        items[index].focus()
+      }
+    }
+    document.addEventListener('keydown', move)
+    return () => document.removeEventListener('keydown', move)
+  }, [])
+  return (
+    <div className="split">
+      <section aria-label="发现清单" className="list-side">
+        <div className="tools">
+          <div className="row">
+            {(Object.keys(verdicts) as Verdict[]).map((v) => (
+              <button
+                key={v}
+                className={'chip ' + verdicts[v][0]}
+                aria-pressed={v === filter}
+                onClick={() => setFilter(filter === v ? undefined : v)}
+              >
+                {verdicts[v][1]} {result?.items.filter((i) => i.verdict === v).length ?? '—'}
+              </button>
+            ))}
+          </div>
+          <div className="between">
+            <div className="row">
+              <select
+                aria-label="严重性"
+                value={severity}
+                onChange={(e) => setSeverity(e.target.value)}
+              >
+                <option value="">全部严重性</option>
+                {['Critical', 'High', 'Medium', 'Low', 'Info'].map((v) => (
+                  <option key={v}>{v}</option>
+                ))}
+              </select>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={blocking}
+                  onChange={(e) => setBlocking(e.target.checked)}
+                />
+                仅阻断
+              </label>
+            </div>
+            <small>仅筛选本页 · J / K 移动，回车打开</small>
+          </div>
+        </div>
+        <div ref={list} className="list-scroll">
+          {rows.loading ? (
+            <Skeleton />
+          ) : rows.error ? (
+            <Notice>
+              {rows.error} <button onClick={rows.refresh}>重试</button>
+            </Notice>
+          ) : !visible.length ? (
+            <div className="empty">
+              <Icon name="search_off" />
+              <p>
+                {result?.items.length
+                  ? '本页没有符合筛选条件的发现。'
+                  : '暂无发现不等于通过。请核对批次阶段及未测范围。'}
+              </p>
+            </div>
+          ) : (
+            visible.map((f) => (
+              <button
+                key={f.finding_id}
+                data-finding={f.finding_id}
+                disabled={reviewing}
+                className="record"
+                aria-pressed={selected === f.finding_id}
+                onClick={() => select(f.finding_id)}
+              >
+                <span className="row">
+                  <code>{f.req_id ?? f.checkpoint_id}</code>
+                  <small>
+                    {categories[f.category]} · {f.evidence_source}
+                  </small>
+                </span>
+                <strong>{f.title}</strong>
+                <code>{f.location_ref ?? '暂无定位'}</code>
+                <Tags item={f} />
+              </button>
+            ))
+          )}
+        </div>
+        {result && (
+          <Pager
+            page={result}
+            locked={reviewing || rows.loading}
+            change={(n) => {
+              setPage(n)
+              setFilter(undefined)
+              setSeverity('')
+              setBlocking(false)
+              select('')
+            }}
+          />
+        )}
+      </section>
+      <section className="detail stack" aria-label="证据详情面板">
+        {selected ? (
+          <EvidencePane key={selected} ctx={ctx} id={selected} onBusy={setReviewing} />
+        ) : (
+          <div className="empty">
+            <Icon name="fact_check" />
+            <h2>选择发现查看证据</h2>
+            <p>按 J 或 K 移动焦点，按回车查看详情。</p>
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
+
+function EvidencePane({
+  id,
+  ctx,
+  onBusy,
+}: {
+  id: string
+  ctx: Context
+  onBusy: (v: boolean) => void
+}) {
+  const { batch: b, epoch, refresh, locked } = ctx
+  const [tab, setTab] = useState(0)
+  const [decision, choose] = useState<Review['decision']>()
+  const [reason, setReason] = useState('')
+  const [attempt, setAttempt] = useState('')
+  const [notice, setNotice] = useState('')
+  const [intent] = useState(() => new Intent())
+  const action = useAction()
+  useSubmission(action.busy, ctx.setSubmitting)
+  const ready = b.status === 'REPORT_READY'
+  const data = useLoad(async (signal) => {
+    const [item, report] = await Promise.all([
+      api.evidence(id, signal),
+      ready ? readReport(b, signal) : undefined,
+    ])
+    if (item.finding_id !== id)
+      throw new ApiError(404, { code: 'NOT_FOUND', message: '资源不可见' })
+    return { item, report, epoch }
+  }, String(epoch))
+  useEffect(() => {
+    choose(undefined)
+    setAttempt('')
+  }, [epoch])
+  const f = data.data?.item
+  if (data.loading || (!data.error && data.data?.epoch !== epoch)) return <Skeleton />
+  if (data.error || !f)
+    return (
+      <Notice>
+        {data.error || '证据不可用。'} <button onClick={refresh}>重新核对</button>
+      </Notice>
+    )
+  const unknown = unknownWrites(f)
+  const offline = ['CANCELLED', 'FAILED'].includes(b.status)
+  const allowed = ready || (offline && !!unknown.length)
+  const busy = locked || !!action.busy
+  const report = data.data?.report
+  const texts = [
+    f.code_location,
+    f.requirement,
+    f.diff,
+    f.exchange && JSON.stringify(f.exchange, null, 2),
+  ]
+  function submit(item: Evidence) {
+    if (!decision) return
+    const body = reviewBody(b, item, decision, reason, attempt)
+    if (!body) {
+      action.setError(!reason.trim() ? '请填写复核理由。' : '请选择关联的未知写尝试。')
+      focusField(!reason.trim() ? 'review-reason' : 'review-attempt')
+      return
+    }
+    setNotice('')
+    onBusy(true)
+    void action
+      .run(
+        'review',
+        async (live) => {
+          const result = await api.review(id, body, intent)
+          if (!live()) return
+          setNotice(
+            result.report_revision === null
+              ? '已核对尝试 ' + result.resolved_attempt_id + '，批次终态保持不变。'
+              : '已追加复核，报告更新至 r' +
+                  result.report_revision +
+                  ' · ' +
+                  delivery(result.delivery_recommendation)[1],
+          )
+          setReason('')
+          choose(undefined)
+          setAttempt('')
+          await refresh()
+        },
+        (e) => {
+          if (e instanceof ApiError && e.problem.code === 'BATCH_VERSION_CONFLICT') {
+            intent.reset()
+            action.setError('报告修订已变化，已停止提交。请核对最新报告与历史后重新选择结论。')
+          }
+          choose(undefined)
+          setAttempt('')
+          void refresh()
+        },
+      )
+      .finally(() => onBusy(false))
+  }
+  return (
+    <>
+      <div>
+        <div className="row mb-2">
+          <code>
+            {f.req_id} · {id} · {f.checkpoint_id}
+          </code>
+          <Tags item={f} />
+        </div>
+        <h2>{f.title}</h2>
+        <p>
+          {f.evidence_source} · {f.evidence_scope}
+        </p>
+      </div>
+      <div className="evidence-tabs" aria-label="证据分区">
+        {['代码位置', '需求原文', '契约差异', '脱敏实跑报文'].map((t, i) => (
+          <button key={t} aria-pressed={i === tab} onClick={() => setTab(i)}>
+            {t}
+          </button>
+        ))}
+      </div>
+      <div className="paper">
+        {!tab && <p className="border-b pb-2 mb-2">{f.location_ref ?? '暂无定位'}</p>}
+        <pre>{texts[tab] ?? '此项证据不可用或已清理。'}</pre>
+      </div>
+      <div>
+        <h3>证据核验 · {f.evidence_verified ? '引用已核验' : '引用未核验'}</h3>
+        <div className="row my-2">
+          <span className="badge">路径 {f.path_valid ? '有效' : '无效'}</span>
+          <span className="badge">
+            符号 {f.symbol_aligned === null ? '不适用' : f.symbol_aligned ? '对齐' : '未对齐'}
+          </span>
+          <code>{f.evidence_support}</code>
+        </div>
+        <p>静态声明不能证明运行正确，全局中间件需人工复核。</p>
+        <p>下一步 · {f.next_action}</p>
+      </div>
+      <div>
+        <h3 className="mb-2">关联执行尝试</h3>
+        <Attempts items={f.attempts_summary} />
+      </div>
+      <div className="paper stack">
+        <h3>人工复核 / 豁免操作</h3>
+        {report && (
+          <p>
+            报告 r{report.report_revision} · {delivery(report.delivery_recommendation)[1]} ·{' '}
+            {report.delivery_reasons.join('、')}
+          </p>
+        )}
+        <p>
+          {ready
+            ? '只追加复核历史，保留原始事实。豁免不计为通过。'
+            : offline
+              ? allowed
+                ? '仅记录线下核对，不重发请求，不改变终态。'
+                : '没有可核对且带尝试 ID 的未知写结果。'
+              : '报告就绪后可复核，当前阶段禁止操作。'}
+        </p>
+        <Notice tone="pass">{notice}</Notice>
+        <div className="row">
+          {(Object.keys(decisions) as Review['decision'][]).map((d) => (
+            <button
+              key={d}
+              disabled={
+                busy || !allowed || (d === 'resolve_unknown_outcome' ? !unknown.length : !ready)
+              }
+              aria-pressed={d === decision}
+              className={d === decision ? 'primary' : ''}
+              onClick={() => {
+                choose(d)
+                setAttempt('')
+                action.setError('')
+              }}
+            >
+              {decisions[d]}
+            </button>
+          ))}
+        </div>
+        {decision === 'resolve_unknown_outcome' && (
+          <label>
+            关联未知写尝试
+            <select
+              id="review-attempt"
+              value={attempt}
+              disabled={busy}
+              onChange={(e) => setAttempt(e.target.value)}
+            >
+              <option value="">请选择</option>
+              {unknown.map((a) => (
+                <option key={a.attempt_id} value={a.attempt_id}>
+                  {a.case_id} · {a.attempt_id} · {a.role}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {allowed && (
+          <>
+            <label>
+              复核理由 *
+              <textarea
+                id="review-reason"
+                value={reason}
+                disabled={busy}
+                onChange={(e) => setReason(e.target.value)}
+              />
+            </label>
+            <button
+              className="primary self-end"
+              disabled={busy || !decision}
+              onClick={() => submit(f)}
+            >
+              {action.busy ? '正在提交…' : '提交复核'}
+            </button>
+          </>
+        )}
+        <Notice>{action.error}</Notice>
+      </div>
+      <div>
+        <h3>复核历史</h3>
+        {f.reviews.length ? <History items={f.reviews} /> : <p>暂无复核记录。</p>}
+      </div>
+    </>
+  )
+}

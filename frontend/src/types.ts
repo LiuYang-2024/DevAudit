@@ -157,6 +157,7 @@ export interface Batch {
   mode: Mode
   environment: Environment
   target_base_url: string | null
+  ai_profile_id?: string | null
   execution_scope: 'static_only' | 'dynamic' | null
   cancel_requested: boolean
   status: Status
@@ -239,6 +240,7 @@ export type ExecStatus =
   | 'SKIPPED_MISSING_PARAM'
   | 'UNKNOWN_OUTCOME'
 export interface Attempt {
+  attempt_id?: string
   case_id: string
   attempt_no: number
   role: string

@@ -13,10 +13,12 @@ export function SecretDialog({
   binding,
   close,
   done,
+  onInvalid,
 }: {
   binding: Binding
   close: () => void
   done: (secret: Secret) => void
+  onInvalid?: () => void
 }) {
   const [index, setIndex] = useState(0)
   const input = useRef<HTMLInputElement>(null)
@@ -51,8 +53,10 @@ export function SecretDialog({
         } else done(result)
       },
       (e) => {
-        if (batch && e instanceof ApiError && e.problem.code === 'STATE_CONFLICT') block(true)
-        else input.current?.focus()
+        if (batch && e instanceof ApiError && e.problem.code === 'STATE_CONFLICT') {
+          block(true)
+          onInvalid?.()
+        } else input.current?.focus()
       },
     )
   }
