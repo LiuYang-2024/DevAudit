@@ -9,6 +9,7 @@ from .projects import Projects
 
 def summary(row):
     return dict(
+        attempt_id=row["id"],
         case_id=row["test_case_id"],
         **pick(
             row,
@@ -94,6 +95,8 @@ class Reports(Projects):
             if (
                 x["id"] == payload["attempt_id"]
                 if payload.get("attempt_id")
+                else x["test_case_id"] == payload["test_case_id"]
+                if payload.get("test_case_id")
                 else x["test_case_id"] in cases
             )
         ]
@@ -144,7 +147,7 @@ class Reports(Projects):
         cases = tx.rows("test_cases", batch_id=bid)
         untested = [] if dynamic else ["仅静态核对，未验证运行行为"]
         untested.extend(
-            x["id"]
+            x["id"] + " · " + last.get(x["id"], "未勾选")
             for x in cases
             if last.get(x["id"]) not in {"PASSED", "ASSERTION_FAILED", "PASSED_CUSTOM"}
         )

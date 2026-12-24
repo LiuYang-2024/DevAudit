@@ -60,8 +60,6 @@ class Projects(Context):
         warnings = []
         if not c["requirements_path"]:
             warnings.append("缺需求")
-        if c["ai_profile_id"]:
-            warnings.append("S1 不调用模型，仅冻结配置")
         return {"project_id": pid, "config": c, "warnings": warnings}
 
     def model(self, tx, c):
@@ -182,10 +180,14 @@ class Projects(Context):
                     if ref:
                         conflict(target_ref(config, request.role) == ref)
                 owner = ("target", self.workspace, pid, request.role)
-            return {
+            result = {
                 "secret_ref": self.vault.put(owner, request.value, ref),
                 "secret_mask": "***",
             }
+
+        if request.batch_id and batch["status"] == "DYNAMIC_TESTING":
+            self.schedule(self.drive, request.batch_id)
+        return result
 
     def save_profile(self, body, key, mid=None):
         old_ref = None
@@ -218,8 +220,31 @@ class Projects(Context):
                         "STRICT_OFFLINE_CONFLICT",
                     )
             data = Profile.model_validate(merged).model_dump()
-            if data["base_url"]:
-                self.inputs.validate_model(data["base_url"])
+            if data["provider_mode"] == "byom_api":
+                self.transport.validate(data, False)
+            if not new and any(
+                old[k] != data[k]
+                for k in (
+                    "model_name",
+                    "base_url",
+                    "provider_mode",
+                    "secret_ref",
+                    "preset_type",
+                    "declared_strict_local",
+                )
+            ):
+                data.update(
+                    last_check_status=None, last_check_at=None, capability_tags_json=[]
+                )
+            if not new and old_ref != data["secret_ref"]:
+                for p in tx.rows("projects", workspace_id=self.workspace):
+                    conflict(
+                        not any(
+                            b["status"] not in FINAL
+                            and b["input_snapshot_json"].get("ai_profile_id") == mid
+                            for b in tx.rows("audit_batches", project_id=p["id"])
+                        )
+                    )
             ref = data["secret_ref"]
             if ref and ref != old_ref:
                 require(self.vault.owns(("ai", self.workspace, None), ref))

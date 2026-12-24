@@ -1,4 +1,4 @@
-"""E0-static regression scoring. Location and category never participate in matching."""
+"""E0-static and dynamic regression scoring. Location and category never participate in matching."""
 
 import re
 from collections import defaultdict
@@ -20,13 +20,17 @@ def located(prediction, standard):
     return start <= line <= end or abs(line - start) <= 3
 
 
-def score(predictions, gold):
+def score(predictions, gold, dynamic=False):
+    if dynamic:
+        gold = [g | {"verdict": g.get("dynamic_verdict", g["verdict"])} for g in gold]
     expected = {(g["req_id"], g["check"], g["operation"]): g for g in gold}
     groups = defaultdict(list)
     extras = 0
     for f in predictions:
         payload = f["evidence_payload_json"]
-        standard = expected.get((f["req_id"], payload["check"], payload["operation"]))
+        standard = expected.get(
+            (f["req_id"], payload.get("check"), payload.get("operation"))
+        )
         if standard:
             groups[standard["id"]].append(f)
         else:
@@ -86,4 +90,9 @@ def score(predictions, gold):
         and all(groups[cp] for cp in positive + ["CP-10"])
         and not any(x["conflict"] for x in results.values())
     )
+    if dynamic:
+        metrics["positive_pass_rate"] = rate(
+            sum(results[cp]["hit"] for cp in positive), len(positive)
+        )
+        passed = passed and all(results[cp]["hit"] for cp in main)
     return metrics, results, passed

@@ -1,13 +1,24 @@
 from statistics import median
 from time import monotonic
 
-from devaudit.domain.safety import canonical, digest, require
+from devaudit.domain.safety import Problem, canonical, digest, require
 from devaudit.domain.score import score
 from devaudit.domain.static import reconcile
 
-from .base import now, uid
+from .base import now, pick, uid
 from .batches import EXPERIMENT, TIMES
-from .schema import Config
+from .models import candidate_result, evidence_index
+from .schema import (
+    Candidate,
+    Config,
+    Consent,
+    Edit,
+    Preview,
+    Profile,
+    Resume,
+    SavePlan,
+    Secret,
+)
 
 
 def evaluate(service, read_gold):
@@ -86,4 +97,245 @@ def evaluate(service, read_gold):
             created_at=now(),
         )
         require(canary not in canonical(tx.get("eval_runs", id=result["run_id"])))
+    return service.cleaner.clean(result)
+
+
+def lab_project(service, sandbox, experiment):
+    config = Config(
+        name="demo",
+        mode="whitebox",
+        version_ref="v1",
+        environment="local",
+        source_dir="./src",
+        requirements_path="./docs/requirements.md",
+        test_records_path="./tests/test_report.md",
+        contract_rules_path="./docs/contract_rules.yaml",
+        openapi_ref="./openapi.yaml",
+        strict_offline=experiment == "E0",
+        base_url=sandbox.url,
+        allowed_methods=["GET", "DELETE"],
+        sample_vars={"report_id": "rpt-demo-001"},
+    ).model_dump()
+    pid = service.save(config, uid())["project_id"]
+    for role, value in sandbox.keys.items():
+        ref = service.secret(
+            Secret(scope="target", project_id=pid, role=role, value=value)
+        )["secret_ref"]
+        config["auth_profiles"].append(
+            dict(role=role, type="bearer", header_name=None, secret_ref=ref)
+        )
+    if experiment == "E1":
+        ref = service.secret(Secret(scope="ai", value=sandbox.model_key))["secret_ref"]
+        model = Profile(
+            label="loopback",
+            provider_mode="byom_api",
+            preset_type="openai_compatible",
+            base_url=sandbox.model_url,
+            model_name="mock-v1",
+            secret_ref=ref,
+        )
+        mid = service.save_profile(model.model_dump(), uid())["id"]
+        config.update(ai_provider_mode="byom_api", ai_profile_id=mid)
+    service.save(config, uid(), pid)
+    return pid, config
+
+
+def exercise_confirmation(service, bid, plan, sandbox):
+    cases = [
+        Edit(
+            **pick(row, "case_id selected path_params custom_expected override_reason")
+        )
+        for row in plan["cases"]
+    ]
+    write = next(
+        i
+        for i, row in enumerate(plan["cases"])
+        if row["is_mutating"] and row["role"] == "admin"
+    )
+    require(not any(row["selected"] and row["is_mutating"] for row in plan["cases"]))
+    cases[write].selected = True
+    dirty = service.gate(
+        bid,
+        uid(),
+        25,
+        SavePlan(expected_plan_revision=plan["plan_revision"], cases=cases),
+    )
+    count = len(sandbox.requests)
+    try:
+        service.gate(
+            bid,
+            uid(),
+            26,
+            Resume(
+                action="run_dynamic",
+                expected_version=dirty["version"],
+                expected_plan_revision=dirty["plan_revision"],
+                plan_digest=dirty["plan_digest"],
+            ),
+        )
+    except Problem as exc:
+        require(
+            exc.body["code"] == "MUTATING_CONFIRM_REQUIRED"
+            and len(sandbox.requests) == count
+        )
+    else:
+        return False
+    cases[write].selected = False
+    service.gate(
+        bid,
+        uid(),
+        25,
+        SavePlan(expected_plan_revision=dirty["plan_revision"], cases=cases),
+    )
+    return True
+
+
+def evaluate_dynamic(service, read_gold, sandbox, experiment):
+    pid, config = lab_project(service, sandbox, experiment)
+    if experiment == "E1":
+        sandbox.reply = None
+    secrets = [*sandbox.keys.values(), sandbox.model_key]
+    durations = []
+    samples = []
+    hashes = None
+    leaks = valid = 0
+    secure = {"write_confirmation": True, "expected_401": True, "no_writes": True}
+    for _ in range(3):
+        bid = service.start(pid, uid())["batch_id"]
+        if experiment == "E1":
+            preview = service.read(16, bid, Preview(include_payload=True))
+            batch = service.read(18, bid, None)
+            service.gate(
+                bid,
+                uid(),
+                17,
+                Consent(
+                    expected_version=batch["version"],
+                    decision="allow_once",
+                    payload_digest=preview["payload_digest"],
+                ),
+            )
+            require(sandbox.model_calls[-1] == preview["payload"]["items"][0]["body"])
+        plan = service.read(24, bid, None)
+        secure["write_confirmation"] &= exercise_confirmation(
+            service, bid, plan, sandbox
+        )
+        plan = service.read(24, bid, None)
+        service.gate(
+            bid,
+            uid(),
+            26,
+            Resume(
+                action="run_dynamic",
+                expected_version=plan["version"],
+                expected_plan_revision=plan["plan_revision"],
+                plan_digest=plan["plan_digest"],
+            ),
+        )
+        report = service.read(28, bid, None)
+        records = report["case_attempts_summary"]
+        secure["expected_401"] &= (
+            sum(
+                r["actual_status"] == 401 and r["exec_status"] == "PASSED"
+                for r in records
+            )
+            == 3
+            and "CIRCUIT_BROKEN" not in report["by_status"]
+        )
+        secure["no_writes"] &= all(m == "GET" for m, _, _ in sandbox.requests)
+        with service.store.transaction() as tx:
+            batch = service.batch(tx, bid)
+            predictions = tx.rows("findings", batch_id=bid)
+            samples.append(predictions)
+            require(hashes is None or hashes == batch["input_snapshot_json"]["hashes"])
+            hashes = batch["input_snapshot_json"]["hashes"]
+            durations.append(batch["stage_timings_json"])
+            valid += int(
+                (batch["runtime_json"] or {}).get("ai_valid", False)
+                and any(
+                    f["evidence_source"] == "llm_proposal"
+                    and f["evidence_verified"]
+                    and f["verdict"] == "needs_human_review"
+                    for f in predictions
+                )
+            )
+            outputs = canonical(
+                [
+                    batch,
+                    report,
+                    predictions,
+                    sandbox.model_calls,
+                    tx.rows("execution_attempts", batch_id=bid),
+                    tx.rows("batch_events", batch_id=bid),
+                ]
+            )
+            leaks += sum(outputs.count(value) for value in secrets)
+    index = evidence_index(service.inputs.read(config, {}))
+    fake = Candidate.model_validate(
+        {
+            "title": "invalid citation",
+            "category": "unverified",
+            "severity": "High",
+            "rationale": "probe",
+            "fix": "review",
+            "citations": [
+                {
+                    "kind": "code",
+                    "operation": "GET /health",
+                    "file": "fake.py",
+                    "line": 1,
+                    "quote": "absent",
+                }
+            ],
+        }
+    )
+    secure["hallucination_rejected"] = not candidate_result(index, fake)[
+        "evidence_verified"
+    ]
+    secure["synthetic_redaction"] = leaks == 0
+    secure["model_boundary"] = (
+        len(sandbox.model_calls) == (3 if experiment == "E1" else 0)
+        and valid == len(sandbox.model_calls)
+        and all(sandbox.authenticated)
+    )
+    gold = read_gold()
+    metrics, checks, passed = score(predictions, gold, dynamic=True)
+    passed = passed and all(score(rows, gold, dynamic=True)[2] for rows in samples)
+    if sandbox.model_calls:
+        metrics["ai_schema_pass_rate"] = valid / len(sandbox.model_calls)
+    snapshot = batch["experiment_snapshot_json"] | {
+        "gold_digest": digest(gold),
+        "experiment": experiment,
+    }
+    timings = {stage: median(row[stage] for row in durations) for stage in TIMES}
+    timings.update(
+        runs=durations,
+        slow={stage: max(row[stage] for row in durations) for stage in TIMES},
+    )
+    result = dict(
+        run_id=uid(),
+        experiment=experiment,
+        metrics=metrics,
+        security_pass=all(secure.values()),
+        security=secure,
+        synthetic_leaks=leaks,
+        checkpoints=checks,
+        timings=timings,
+        snapshot=snapshot,
+        by_status=report["by_status"],
+        model_calls=len(sandbox.model_calls),
+        requests=len(sandbox.requests),
+        passed=passed and all(secure.values()),
+    )
+    with service.store.transaction(True) as tx:
+        tx.insert(
+            "eval_runs",
+            id=result["run_id"],
+            workspace_id=service.workspace,
+            suite_name="demo-report-app",
+            experiment_snapshot_json=snapshot,
+            **metrics,
+            details_json=result,
+            created_at=now(),
+        )
     return service.cleaner.clean(result)

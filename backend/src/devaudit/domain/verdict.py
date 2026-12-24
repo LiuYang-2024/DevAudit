@@ -77,16 +77,9 @@ def guard(
         )
         if aligned:
             text = "\n".join(lines[max(0, route["start"] - 4) : route["end"] + 3])
-            contradiction = claim == "missing_role" and any(
-                re.search(r"admin|role|scope", d, re.IGNORECASE)
-                for d in route["depends"]
-            )
     elif kind == "contract":
         valid = node is not None
         text = str(node or "")
-        contradiction = bool(
-            node and claim == "missing_403" and "403" in node["responses"]
-        )
     elif kind == "history":
         text = index["history"]
         valid = bool(quote and quote in text)
@@ -95,6 +88,16 @@ def guard(
         text = str(index["requirements"].get(req_id, ""))
     if req_id:
         valid = valid and req_id in index["requirements"]
+    if claim == "missing_403" and node and "403" in node["responses"]:
+        contradiction = True
+    if (
+        claim == "missing_role"
+        and route
+        and any(
+            re.search(r"admin|role|scope", d, re.IGNORECASE) for d in route["depends"]
+        )
+    ):
+        contradiction = True
     support = "unverified_semantic"
     if contradiction:
         support = "contradicted_by_fact"

@@ -200,9 +200,6 @@ def git_state(folder, root):
 
 
 class LocalInputs:
-    def validate_model(self, url):
-        endpoint(url)
-
     def __init__(self, root, cleaner):
         require(not str(root).startswith(("\\\\", "//")), UNSAFE)
         self.root = Path(root).resolve(strict=True)

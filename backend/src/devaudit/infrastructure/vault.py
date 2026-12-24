@@ -11,6 +11,11 @@ class Vault:
     def owns(self, owner, ref):
         return self.pools[owner[0]].get(ref, (None,))[0] == owner
 
+    def get(self, owner, ref):
+        entry = self.pools[owner[0]].get(ref)
+        conflict(entry and entry[0] == owner)
+        return entry[1]
+
     def compatible(self, owner, ref):
         return ref.startswith("session:") and (
             self.owns(owner, ref)

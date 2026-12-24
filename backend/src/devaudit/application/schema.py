@@ -1,6 +1,8 @@
+import re
 from typing import Annotated, Literal
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -48,7 +50,10 @@ class Citation(Input):
     file: S = ""
     line: PositiveInt | None = None
     req_id: S | None = None
-    quote: S
+    quote: S = Field(validation_alias=AliasChoices("quoted_excerpt", "quote"))
+    claim: Literal["missing_403", "missing_role", "declaration", "semantic"] = (
+        "semantic"
+    )
 
 
 class Candidate(Input):
@@ -57,7 +62,7 @@ class Candidate(Input):
     title: S
     category: Category
     severity: Severity
-    citations: Annotated[list[Citation], Field(min_length=1)]
+    citations: Annotated[list[Citation], Field(min_length=1, max_length=8)]
     rationale: S
     fix: S
 
@@ -101,6 +106,15 @@ class Auth(Input):
                     "te",
                     "expect",
                     "x-devaudit-token",
+                    "x-http-method-override",
+                    "x-method-override",
+                    "x-http-method",
+                    "x-original-url",
+                    "x-rewrite-url",
+                    "forwarded",
+                    "x-forwarded-host",
+                    "x-forwarded-for",
+                    "accept-encoding",
                 }
             )
         return self
@@ -261,3 +275,74 @@ class Filter(Page):
     def valid(self):
         require(not self.status or self.status in ACTIVE | FINAL | {"DRAFT", "READY"})
         return self
+
+
+Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class Check(Input):
+    project_id: ID | None = None
+    strict_offline: bool = False
+
+
+class Proposal(Input):
+    candidates: Annotated[list[Candidate], Field(max_length=32)]
+
+
+class Preview(Page):
+    include_payload: bool = False
+    download: bool = False
+
+
+class Consent(Cancel):
+    payload_digest: Digest
+    decision: Literal["allow_once", "fallback_deterministic"]
+
+
+class Expected(Input):
+    expected_statuses: Annotated[
+        list[Annotated[int, Field(ge=100, le=599)]], Field(min_length=1, max_length=500)
+    ]
+    content_type: S | None = None
+    json_path: dict[S, str | int | float | bool | None] | None = None
+    body_contains: list[S] | None = None
+    body_not_contains: list[S] | None = None
+
+    @model_validator(mode="after")
+    def valid(self):
+        require(len(set(self.expected_statuses)) == len(self.expected_statuses))
+        for path in self.json_path or {}:
+            require(re.fullmatch(r"(?:\$|[\w-]+)(?:\.[\w-]+|\[\d{1,8}\])*", path))
+        return self
+
+
+class Edit(Input):
+    case_id: ID
+    selected: bool
+    path_params: dict[S, S]
+    custom_expected: Expected | None
+    override_reason: S | None = None
+
+
+class SavePlan(Input):
+    expected_plan_revision: PositiveInt
+    cases: list[Edit]
+    confirm_readonly_export: bool = False
+
+
+class Resume(Cancel):
+    action: Literal["run_dynamic", "static_only_report"]
+    expected_plan_revision: PositiveInt | None = None
+    plan_digest: Digest | None = None
+    confirm_mutating: bool = False
+
+    @model_validator(mode="after")
+    def valid(self):
+        if self.action == "run_dynamic":
+            require(self.expected_plan_revision and self.plan_digest)
+        return self
+
+
+class Download(Input):
+    format: Literal["html", "md"]
+    report_revision: PositiveInt | None = None
