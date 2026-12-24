@@ -6,8 +6,10 @@ from devaudit.domain.static import reconcile, sample_state
 from devaudit.domain.verdict import manifest
 
 from .base import now, pick, uid
+from .execution import Execution, settle_attempts
+from .plans import export_state, missing_roles, plan_digest, view_case
 from .projects import profile_view
-from .reports import Reports, advance, counts, event, finding_view
+from .reports import advance, counts, event, finding_view
 from .schema import ACTIVE, FINAL, READ
 
 EXPERIMENT = {
@@ -15,7 +17,7 @@ EXPERIMENT = {
     "model_name": None,
     "model_version": None,
     "prompt_version": None,
-    "rule_version": "s1.1",
+    "rule_version": "s2.1",
     "workflow_version": "v0.3-M1a-frozen",
     "dataset_version": None,
     "retrieval_config": {},
@@ -23,51 +25,9 @@ EXPERIMENT = {
 TIMES = {"static_ms": 0, "ai_ms": 0, "human_wait_ms": 0, "dynamic_ms": 0}
 
 
-def export_state(tx, b, current):
-    reason = "当前修订尚无只读批准"
-    if b["cancel_requested"] or b["status"] not in {"WAITING_HUMAN", "REPORT_READY"}:
-        reason = "当前阶段不允许导出"
-    else:
-        c = b["input_snapshot_json"]
-        for approval in tx.rows(
-            "approval_records",
-            batch_id=b["id"],
-            plan_revision=b["plan_revision"],
-            plan_digest=b["plan_digest"],
-        ):
-            if (
-                approval["action"] not in {"readonly_export", "run_dynamic"}
-                or not b["plan_digest"]
-            ):
-                continue
-            if (
-                approval["environment"] != c["environment"]
-                or approval["target_base_url"] != c["target_base_url"]
-            ):
-                continue
-            reason = "没有已批准的只读用例"
-            for case in tx.rows(
-                "test_cases", batch_id=b["id"], selected=True, is_mutating=False
-            ):
-                if (
-                    case["method"]
-                    in set(READ)
-                    & set(current["allowed_methods"])
-                    & set(c["allowed_methods"])
-                    and case["id"] in approval["approved_case_ids_json"]
-                    and case["param_state"] != "missing"
-                ):
-                    return {
-                        "readonly_export_eligible": True,
-                        "export_ineligible_reason": None,
-                    }
-    return {"readonly_export_eligible": False, "export_ineligible_reason": reason}
-
-
 def record_plan(tx, b, plan):
     c = b["input_snapshot_json"]
     roles = {a["role"] for a in c["auth_profiles"]}
-    cases = []
     for source, op, role in plan:
         method, _, path = op.partition(" ")
         if method not in READ + [
@@ -82,7 +42,7 @@ def record_plan(tx, b, plan):
         expectations = (
             {"anonymous": 200}
             if role == "public"
-            else {role: 200, "normal_user": 403, "anonymous": 401}
+            else {"normal_user": 403, role: 200, "anonymous": 401}
         )
         for who, status in expectations.items():
             missing = who != "anonymous" and who not in roles
@@ -111,8 +71,7 @@ def record_plan(tx, b, plan):
                 "overrides_requirement_expectation": False,
                 "origin": "rule",
             }
-            tx.insert("test_cases", **case, yaml_raw=canonical(case))
-            cases.append(case)
+            tx.insert("test_cases", **case, yaml_raw=canonical(view_case(case)))
             if skip:
                 tx.insert(
                     "execution_attempts",
@@ -126,59 +85,10 @@ def record_plan(tx, b, plan):
                     exec_status=skip,
                     finished_at=now(),
                 )
-    return digest(
-        [
-            c["environment"],
-            c["target_base_url"],
-            c["allowed_methods"],
-            sorted(cases, key=lambda x: x["id"]),
-        ]
-    )
+    return plan_digest(b, tx.rows("test_cases", batch_id=b["id"]))
 
 
-def settle_attempts(tx, b):
-    """No dispatcher in S1. Record the uncertainty of each interrupted attempt."""
-    bid = b["id"]
-    linked = {
-        x["evidence_payload_json"].get("attempt_id")
-        for x in tx.rows("findings", batch_id=bid)
-    }
-    for attempt in tx.rows("execution_attempts", batch_id=bid):
-        aid = attempt["id"]
-        status = attempt["exec_status"]
-        if status in {"DISPATCHING", "PENDING"}:
-            final = "UNKNOWN_OUTCOME" if status == "DISPATCHING" else "CANCELLED"
-            tx.update(
-                "execution_attempts",
-                {"id": aid, "exec_status": status},
-                exec_status=final,
-                finished_at=now(),
-            )
-            status = final
-        if status == "UNKNOWN_OUTCOME" and attempt["is_mutating"] and aid not in linked:
-            case = tx.get("test_cases", batch_id=bid, id=attempt["test_case_id"])
-            tx.insert(
-                "findings",
-                id=uid(),
-                batch_id=bid,
-                checkpoint_id=case["source_ref"],
-                title="写入结果未知",
-                category="unverified",
-                severity="Critical",
-                is_blocking=True,
-                verdict="needs_human_review",
-                evidence_source="dynamic_httpx",
-                evidence_scope="仅确认派发记录，未确认目标结果",
-                path_valid=True,
-                evidence_support="unverified_semantic",
-                evidence_verified=True,
-                evidence_payload_json={"attempt_id": aid, "test_case_id": case["id"]},
-                next_action="线下核对，禁止重发",
-                created_at=now(),
-            )
-
-
-class Service(Reports):
+class Service(Execution):
     def projects(self, tx, query):
         result = []
         for project in sorted(
@@ -232,21 +142,23 @@ class Service(Reports):
                 b,
                 "project_id version_ref execution_scope cancel_requested status version plan_revision plan_digest report_revision",
             ),
-            **pick(c, "mode environment target_base_url"),
+            **pick(c, "mode environment target_base_url ai_profile_id"),
             **pick(b["build_manifest_json"], "build_consistency contract_consistency"),
             counts=counts(tx, bid),
             error_code=b["error_summary"],
         )
-        result.update(export_state(tx, b, self.current(tx, b["project_id"])[0]))
-        if b["status"] not in FINAL:
-            roles = [
-                a["role"]
-                for a in c.get("auth_profiles", [])
-                if not self.vault.owns(
-                    ("target", self.workspace, b["project_id"], a["role"]),
-                    a["secret_ref"],
-                )
-            ]
+        result.update(export_state(tx, b))
+        if b["status"] in {"WAITING_HUMAN", "DYNAMIC_TESTING"}:
+            rows = tx.rows("test_cases", batch_id=bid, selected=True)
+            if b["status"] == "DYNAMIC_TESTING":
+                ids = {
+                    a["test_case_id"]
+                    for a in tx.rows(
+                        "execution_attempts", batch_id=bid, exec_status="PENDING"
+                    )
+                }
+                rows = [r for r in rows if r["id"] in ids]
+            roles = missing_roles(self, b, rows)
             if roles:
                 result.update(missing_roles=roles, error_code="SECRET_REAUTH_REQUIRED")
         return result
@@ -269,6 +181,20 @@ class Service(Reports):
             if op == 22:
                 return self.detail(tx, resource)
             b = self.batch(tx, resource)
+            if op == 16:
+                return self.preview(b, query)
+            if op == 24:
+                return self.plan(tx, b)
+            if op == 27:
+                return self.suite(tx, b)
+            if op in {28, 29}:
+                conflict(b["status"] == "REPORT_READY")
+                rev = (query.report_revision if op == 29 else None) or b[
+                    "report_revision"
+                ]
+                return tx.get(
+                    "report_snapshots", batch_id=resource, report_revision=rev
+                )["report_json"]
             if op == 18:
                 return self.view_batch(tx, b)
             if op == 21:
@@ -318,6 +244,9 @@ class Service(Reports):
         experiment = EXPERIMENT | {
             "model_provider": c["ai_provider_mode"],
             "model_name": model.get("model_name"),
+            "prompt_version": "s2.1" if model else None,
+            "model_version": model.get("model_name"),
+            "dataset_version": digest(facts["hashes"]),
         }
         with self.store.transaction(True) as tx:
             replay, current = self.prepare(tx, pid, key)
@@ -374,25 +303,66 @@ class Service(Reports):
                 return
             for f in findings:
                 tx.insert("findings", id=uid(), batch_id=bid, created_at=now(), **f)
-            fields = {"scan_index_json": index, "stage_timings_json": timings}
-            if (
-                c["ai_provider_mode"] != "disabled"
-                and not c["model"]["declared_strict_local"]
-            ):
-                advance(tx, b, "WAITING_PRIVACY", **fields)
-                return
-            if c["mode"] != "static_only":
-                advance(
-                    tx,
-                    b,
-                    "WAITING_HUMAN",
-                    plan_revision=1,
-                    plan_digest=record_plan(tx, b, plan),
-                    **fields,
+            fields = {
+                "scan_index_json": index | {"plan": plan},
+                "stage_timings_json": timings,
+            }
+            b.update(fields)
+            if c["ai_provider_mode"] != "disabled":
+                fields.update(self.preview_fields(c, facts))
+                stage = (
+                    "AI_ANALYZING"
+                    if c["model"]["declared_strict_local"]
+                    else "WAITING_PRIVACY"
                 )
-                return
+                advance(tx, b, stage, **fields)
+            else:
+                self.plan_or_report(tx, b, **fields)
+        self.drive(bid)
+
+    def plan_or_report(self, tx, b, **fields):
+        fields.setdefault("error_summary", None)
+        if b["input_snapshot_json"]["mode"] == "static_only":
             advance(tx, b, "REPORT_GENERATING", execution_scope="static_only", **fields)
-        self.complete(bid)
+        else:
+            advance(
+                tx,
+                b,
+                "WAITING_HUMAN",
+                plan_revision=1,
+                plan_digest=record_plan(tx, b, b["scan_index_json"]["plan"]),
+                **fields,
+            )
+
+    def cursor(self, bid):
+        with self.store.transaction() as tx:
+            b = self.batch(tx, bid)
+            c = b["input_snapshot_json"]
+            result = dict(
+                batch_id=bid,
+                project_id=b["project_id"],
+                mode=c["mode"],
+                strict_offline=c["strict_offline"],
+                ai_mode=c["ai_provider_mode"],
+                current_stage="CANCELLED" if b["cancel_requested"] else b["status"],
+            )
+            consents = tx.rows("privacy_consents", batch_id=bid)
+            if consents:
+                result["privacy_decision"] = consents[-1]["decision"]
+            for approval in tx.rows("approval_records", batch_id=bid):
+                if approval["action"] != "readonly_export":
+                    result.update(
+                        human_action=approval["action"],
+                        confirm_mutating=approval["confirm_mutating"],
+                    )
+            return result
+
+    def drive(self, bid):
+        try:
+            with SafeErrors():
+                self.workflow.run(self, bid)
+        except Problem:
+            self.finish(bid, failed=True)
 
     def complete(self, bid):
         with self.store.transaction(True) as tx:
@@ -433,14 +403,28 @@ class Service(Reports):
                 {"batch_id": bid, "cancel_requested": True, "version": b["version"]},
                 bid,
             )
-        self.schedule(self.finish, bid)
+        self.schedule(self.cancel_after_grace, bid)
         return result
+
+    def cancel_after_grace(self, bid):
+        from time import sleep
+
+        deadline = monotonic() + 0.25
+        while monotonic() < deadline:
+            with self.store.transaction() as tx:
+                if not tx.rows(
+                    "execution_attempts", batch_id=bid, exec_status="DISPATCHING"
+                ):
+                    break
+            sleep(0.02)
+        self.finish(bid)
 
     def finish(self, bid, failed=False):
         with self.store.transaction(True) as tx:
             b = self.batch(tx, bid)
             if b["status"] in FINAL or not (failed or b["cancel_requested"]):
                 return
+            self.interrupt_ai(tx, b)
             settle_attempts(tx, b)
             status = "CANCELLED" if b["cancel_requested"] else "FAILED"
             advance(
@@ -451,6 +435,47 @@ class Service(Reports):
                 error_summary="INPUT_OR_SCAN_FAILED" if status == "FAILED" else None,
             )
 
+    def interrupt_ai(self, tx, b):
+        for consent in tx.rows("privacy_consents", batch_id=b["id"]):
+            for row in tx.rows("ai_dispatches", consent_id=consent["id"]):
+                if row["state"] in {"PENDING", "DISPATCHING"}:
+                    tx.update(
+                        "ai_dispatches",
+                        {"id": row["id"]},
+                        updated_at=now(),
+                        state="CANCELLED"
+                        if row["state"] == "PENDING"
+                        else "UNKNOWN_OUTCOME",
+                    )
+
+    def upgrade_waiting(self, row):
+        """S1 waiting batches predate the send manifest and complete case digest."""
+        if row["experiment_snapshot_json"].get("rule_version") != "s1.1":
+            return
+        stage = row["status"]
+        if stage not in {"WAITING_PRIVACY", "WAITING_HUMAN"}:
+            return
+        c = row["input_snapshot_json"]
+        fields = {}
+        if stage == "WAITING_PRIVACY" and not row["preview_json"]:
+            data = self.inputs.read(c, c["probes"])
+            conflict(data["hashes"] == c["hashes"])
+            _, plan, index = reconcile(data, c)
+            fields = self.preview_fields(c, data)
+            fields["scan_index_json"] = index | {"plan": plan}
+        with self.store.transaction(True) as tx:
+            b = self.batch(tx, row["id"])
+            if b["cancel_requested"] or b["version"] != row["version"]:
+                return
+            if stage == "WAITING_HUMAN":
+                digest_now = plan_digest(b, tx.rows("test_cases", batch_id=b["id"]))
+                if digest_now != b["plan_digest"]:
+                    fields = dict(
+                        plan_digest=digest_now, plan_revision=b["plan_revision"] + 1
+                    )
+            if fields:
+                advance(tx, b, stage, **fields)
+
     def recover(self):
         with self.store.transaction() as tx:
             batches = [
@@ -459,13 +484,41 @@ class Service(Reports):
                 for b in tx.rows("audit_batches", project_id=p["id"])
                 if b["status"] in ACTIVE
             ]
-        for b in batches:
-            if b["cancel_requested"] or b["status"] == "DYNAMIC_TESTING":
-                self.finish(b["id"], failed=True)
-            elif b["status"] == "STATIC_SCANNING":
-                self.schedule(self.scan, b["id"])
-            elif b["status"] == "REPORT_GENERATING":
-                self.schedule(self.complete, b["id"])
+        for row in batches:
+            if row["cancel_requested"]:
+                self.finish(row["id"])
+        for row in batches:
+            if row["cancel_requested"]:
+                continue
+            bid = row["id"]
+            try:
+                with SafeErrors():
+                    self.upgrade_waiting(row)
+            except Problem:
+                self.finish(bid, failed=True)
+                continue
+            with self.store.transaction(True) as tx:
+                b = self.batch(tx, bid)
+                if b["status"] == "DYNAMIC_TESTING":
+                    settle_attempts(tx, b, cancel=False)
+                if (
+                    b["status"] == "AI_ANALYZING"
+                    and (b["runtime_json"] or {}).get("ai_dispatch") == "DISPATCHING"
+                ):
+                    self.interrupt_ai(tx, b)
+                    self.model_gap(tx, b)
+                    event(tx, b, "warning", "模型派发结果未知，禁止重发，转人工")
+                    self.plan_or_report(
+                        tx,
+                        b,
+                        runtime_json={
+                            "ai_dispatch": "UNKNOWN_OUTCOME",
+                            "ai_valid": False,
+                        },
+                    )
+            self.schedule(
+                self.scan if b["status"] == "STATIC_SCANNING" else self.drive, bid
+            )
 
     def events(self, bid, cursor):
         with self.store.transaction() as tx:

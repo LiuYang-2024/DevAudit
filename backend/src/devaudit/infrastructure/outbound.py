@@ -1,0 +1,192 @@
+"""Validate all resolved addresses, pin a literal, preserve TLS hostname and Host."""
+
+import asyncio
+import ipaddress
+import json
+import re
+import socket
+import ssl
+from functools import cache
+from urllib.parse import urlsplit
+
+import httpx
+
+from devaudit.domain.safety import Problem, canonical, require
+
+from .local import OFFLINE, UNSAFE, endpoint
+
+
+def model_endpoint(url, local):
+    p = urlsplit(url)
+    if local or p.hostname in {"localhost", "127.0.0.1", "::1"}:
+        return endpoint(url, local)
+    require(
+        p.scheme == "https"
+        and p.hostname
+        and p.username is None
+        and p.port != 0
+        and not re.search(r"[\s\\?#%]", url)
+        and ".." not in p.path.split("/")
+        and re.fullmatch(r"[a-zA-Z0-9.-]+", p.hostname),
+        UNSAFE,
+    )
+    return p, p.port or 443
+
+
+@cache
+def tls_context():
+    # Avoid global proxy and key-log environment settings.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_default_certs()
+    return ctx
+
+
+async def exchange(method, url, headers, timeout, *, local=True, content=None):
+    parsed, port = model_endpoint(url, local)
+    async with asyncio.timeout(timeout):
+        addresses = await asyncio.get_running_loop().getaddrinfo(
+            parsed.hostname, port, type=socket.SOCK_STREAM
+        )
+        ips = [addr[4][0] for addr in addresses]
+        is_loop = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+        require(
+            ips
+            and all(
+                ip in {"127.0.0.1", "::1"}
+                if is_loop
+                else ipaddress.ip_address(ip).is_global
+                and not ipaddress.ip_address(ip).is_multicast
+                and ip != "168.63.129.16"
+                for ip in ips
+            ),
+            UNSAFE,
+        )
+        ip = "127.0.0.1" if "127.0.0.1" in ips else ips[0]
+        target = httpx.URL(url).copy_with(host=ip)
+        async with httpx.AsyncClient(
+            verify=tls_context(),
+            trust_env=False,
+            follow_redirects=False,
+            timeout=timeout,
+        ) as client:
+            async with client.stream(
+                method,
+                target,
+                content=content,
+                headers={
+                    **headers,
+                    "Host": parsed.netloc,
+                    "Accept-Encoding": "identity",
+                },
+                extensions={"sni_hostname": parsed.hostname},
+            ) as r:
+                require(not 300 <= r.status_code < 400, UNSAFE)
+                require(
+                    r.headers.get("content-encoding", "identity").lower() == "identity",
+                    UNSAFE,
+                )
+                data = bytearray()
+                async for chunk in r.aiter_raw():
+                    require(len(data) + len(chunk) <= 2_000_000)
+                    data.extend(chunk)
+                return r.status_code, r.headers.get("content-type", ""), bytes(data)
+
+
+class OpenAICompatAdapter:
+    def validate(self, profile, strict):
+        require(
+            profile["provider_mode"] == "byom_api"
+            and (not strict or profile["declared_strict_local"]),
+            OFFLINE,
+            400,
+            "离线设置冲突",
+        )
+        p, _ = model_endpoint(profile["base_url"], profile["declared_strict_local"])
+        if not profile.get("secret_ref"):
+            require(
+                p.hostname in {"localhost", "127.0.0.1", "::1"}
+                and profile["preset_type"] != "gemini"
+            )
+        require(
+            re.fullmatch(r"[\w.:/-]+", profile["model_name"])
+            and ".." not in profile["model_name"]
+        )
+
+    def envelope(self, profile, strict, prompt):
+        self.validate(profile, strict)
+        model = profile["model_name"]
+        base = profile["base_url"].rstrip("/")
+        preset = profile["preset_type"]
+        if preset == "gemini":
+            if not re.search(r"/v\d+(?:beta)?$", base):
+                base += "/v1beta"
+            url = base + "/models/" + model.removeprefix("models/") + ":generateContent"
+            body = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json"},
+            }
+        else:
+            messages = [{"role": "user", "content": prompt}]
+            body = {"messages": messages, "model": model, "stream": False}
+            if preset == "ollama":
+                url = base.removesuffix("/api") + "/api/chat"
+                body["format"] = "json"
+            else:
+                if not urlsplit(base).path:
+                    base += "/v1"
+                url = (
+                    base
+                    if base.endswith("/chat/completions")
+                    else base + "/chat/completions"
+                )
+        return {"url": url, "model": model, "body": body}
+
+    async def generate(self, profile, strict, envelope, key):
+        self.validate(profile, strict)
+        expected = self.envelope(profile, strict, "")
+        require(
+            envelope["url"] == expected["url"]
+            and envelope["model"] == expected["model"],
+            UNSAFE,
+        )
+        headers = {"Content-Type": "application/json"}
+        preset = profile["preset_type"]
+        if key:
+            if preset == "gemini":
+                headers["x-goog-api-key"] = key
+            else:
+                headers["Authorization"] = "Bearer " + key
+        status, _, raw = await exchange(
+            "POST",
+            envelope["url"],
+            headers,
+            profile["timeout_sec"],
+            local=profile["declared_strict_local"],
+            content=canonical(envelope["body"]).encode(),
+        )
+        require(200 <= status < 300, "MODEL_UNAVAILABLE")
+        try:
+            data = json.loads(raw)
+            if preset == "gemini":
+                text = data["candidates"][0]["content"]["parts"][0]["text"]
+            elif preset == "ollama":
+                text = data["message"]["content"]
+            else:
+                text = data["choices"][0]["message"]["content"]
+            result = json.loads(text)
+            canonical(result)
+            require(isinstance(result, dict), "INVALID_MODEL_JSON")
+            return result
+        except (ValueError, TypeError, KeyError, IndexError, RecursionError):
+            raise Problem("INVALID_MODEL_JSON") from None
+
+    async def target(self, base, case, path, auth, key):
+        endpoint(base, True)
+        headers = {}
+        if auth:
+            kind = auth["type"]
+            name = {"bearer": "Authorization", "cookie": "Cookie"}.get(
+                kind, auth["header_name"]
+            )
+            headers[name] = "Bearer " + key if kind == "bearer" else key
+        return await exchange(case["method"], base + path, headers, 10)

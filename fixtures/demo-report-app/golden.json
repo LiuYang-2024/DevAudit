@@ -10,6 +10,7 @@
     },
     {
         "id":  "CP-02",
+        "dynamic_verdict":  "fail_confirmed",
         "req_id":  "REQ-003",
         "check":  "access",
         "operation":  "GET /reports/export",
@@ -33,6 +34,7 @@
     },
     {
         "id":  "CP-06",
+        "dynamic_verdict":  "pass",
         "req_id":  "REQ-005",
         "check":  "access",
         "operation":  "GET /admin/audit-logs",
@@ -47,6 +49,7 @@
     },
     {
         "id":  "CP-07",
+        "dynamic_verdict":  "pass",
         "req_id":  "REQ-006",
         "check":  "access",
         "operation":  "GET /reports/{report_id}/summary",

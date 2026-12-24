@@ -1,0 +1,23 @@
+$ alembic upgrade head
+
+exit_code=0
+$ alembic current
+001_frozen (head)
+exit_code=0
+$ alembic upgrade head
+
+exit_code=0
+$ python tools/verify_schema.py data/<fresh>.db
+SQLite 3.50.4
+connection 1: foreign_keys=1, foreign_key_check=0, integrity_check=ok
+connection 2: foreign_keys=1, foreign_key_check=0, integrity_check=ok
+business tables 15 ai_dispatches, ai_profiles, approval_records, audit_batches, batch_events, eval_runs, execution_attempts, findings, human_reviews, idempotency_keys, privacy_consents, project_inputs, projects, report_snapshots, test_cases
+explicit indexes 15 ix_batch_latest, ix_cases_selected, ix_consent_scope, ix_eval_history, ix_event_replay, ix_evidence, ix_input_model, ix_key_purge, ix_pending, ix_projects_workspace, ix_recovery, ix_review_attempt, ux_default_model, ux_one_active_batch_per_project, ux_review_report_rev
+CREATE UNIQUE INDEX ux_one_active_batch_per_project ON audit_batches(project_id) WHERE status NOT IN ('REPORT_READY','CANCELLED','FAILED')
+CREATE UNIQUE INDEX ux_review_report_rev ON human_reviews(finding_id,report_revision) WHERE report_revision IS NOT NULL
+CREATE INDEX ix_review_attempt ON human_reviews(attempt_id,decision)
+test_cases CHECK(param_state IN ('not_applicable','missing','provided_unverified','verified_precondition')),
+human_reviews attempt_id TEXT, -- 关联未知写尝试（resolve_unknown_outcome 必填） CHECK(decision<>'resolve_unknown_outcome' OR attempt_id IS NOT NULL),
+human_reviews attempt_id TEXT, -- 关联未知写尝试（resolve_unknown_outcome 必填） CHECK(decision IN ('confirm_defect','mark_false_positive','approve_exception','resolve_unknown_outcome')), CHECK(decision<>'resolve_unknown_outcome' OR attempt_id IS NOT NULL), CHECK(report_revision IS NOT NULL OR decision='resolve_unknown_outcome')
+schema checks passed
+exit_code=0

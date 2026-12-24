@@ -7,10 +7,12 @@ from .application.batches import Service
 from .domain.safety import Sanitizer, digest
 from .infrastructure.db import Store, migrate
 from .infrastructure.local import LocalInputs
+from .infrastructure.outbound import OpenAICompatAdapter
 from .infrastructure.vault import Vault
+from .infrastructure.workflow import Workflow
 
 
-def service_for(root, database, schedule):
+def service_for(root, database, schedule, threshold=2):
     cleaner = Sanitizer()
     inputs = LocalInputs(root, cleaner)
     root = inputs.root
@@ -24,13 +26,16 @@ def service_for(root, database, schedule):
         inputs,
         Vault(cleaner),
         cleaner,
-        schedule,
+        schedule or (lambda job, bid: job(bid)),
+        OpenAICompatAdapter(),
+        Workflow(database.with_name(database.name + ".checkpoints.sqlite")),
+        threshold,
     )
 
 
-def create_app(root, database, port, token, code):
+def create_app(root, database, port, token, code, threshold=2):
     pool = ThreadPoolExecutor(max_workers=3)
-    service = service_for(root, database, pool.submit)
+    service = service_for(root, database, pool.submit, threshold)
 
     @asynccontextmanager
     async def lifespan(app):

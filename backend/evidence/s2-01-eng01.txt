@@ -1,0 +1,31 @@
+$ python --version
+Python 3.13.11
+exit_code=0
+$ python -m pip check
+No broken requirements found.
+exit_code=0
+$ lint-imports --no-cache
+
+╔══╗─────────▶╔╗ ╔╗      ╔╗◀───┐
+╚╣╠╝◀─────┐  ╔╝╚╗║║────▶╔╝╚╗   │
+ ║║   ╔══╦══╦╩╗╔╝║║  ╔╦═╩╗╔╝╔═╦══╗
+ ║║╔══╣╔╗║╔╗║╔╣║ ║║ ╔╬╣╔╗║║ ║│║╔═╝
+╔╣╠╣║║║╚╝║╚╝║║║╚╗║╚═╝║║║║║╚╗║═╣║
+╚══╩╩╩╣╔═╩══╩╝╚═╝╚═══╩╩╝╚╩═╩╩═╩╝
+  └──▶║║                    ▲
+      ╚╝────────────────────┘
+
+
+---------
+Contracts
+---------
+
+Analyzed 78 files, 172 dependencies.
+------------------------------------
+
+ENG-01 inbound layers KEPT
+ENG-01 no adapter reachability KEPT
+ENG-01 pure domain KEPT
+
+Contracts: 3 kept, 0 broken.
+exit_code=0

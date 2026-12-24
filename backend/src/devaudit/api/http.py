@@ -16,15 +16,23 @@ from starlette.concurrency import run_in_threadpool
 from devaudit.application.base import SafeErrors
 from devaudit.application.schema import (
     Cancel,
+    Check,
     Config,
+    Consent,
+    Download,
     Filter,
     Page,
+    Preview,
     Probe,
     Profile,
+    Resume,
     Review,
+    SavePlan,
     Secret,
 )
 from devaudit.domain.safety import Problem, canonical, require
+
+from .attachments import attachment
 
 PREFIX = "/api/v1"
 ROUTES = {
@@ -39,6 +47,15 @@ ROUTES = {
     9: ("POST", "/ai-profiles"),
     10: ("PATCH", "/ai-profiles/{id}"),
     11: ("DELETE", "/ai-profiles/{id}"),
+    13: ("POST", "/ai-profiles/{id}/self-check"),
+    16: ("GET", "/batches/{batch_id}/privacy-preview"),
+    17: ("POST", "/batches/{batch_id}/privacy-consent"),
+    24: ("GET", "/batches/{batch_id}/test-cases"),
+    25: ("PUT", "/batches/{batch_id}/test-cases"),
+    26: ("POST", "/batches/{batch_id}/resume"),
+    27: ("GET", "/batches/{batch_id}/test-cases/export"),
+    28: ("GET", "/batches/{batch_id}/report"),
+    29: ("GET", "/batches/{batch_id}/report/export"),
     15: ("POST", "/projects/{project_id}/batches"),
     18: ("GET", "/batches/{batch_id}"),
     19: ("GET", "/batches/{batch_id}/events"),
@@ -54,6 +71,10 @@ BODY = {
     7: Secret,
     9: Profile,
     10: dict,
+    13: Check,
+    17: Consent,
+    25: SavePlan,
+    26: Resume,
     20: Cancel,
     23: Review,
 }
@@ -135,17 +156,29 @@ def input_for(op, raw, request):
 
 def parse_query(op, r):
     params = unique(r.query_params.multi_items())
-    if op in (1, 8, 21):
+    if op in (1, 8, 21, 16, 29):
+        if op == 16:
+            for flag in ("include_payload", "download"):
+                if flag in params:
+                    require(params[flag] in ("true", "false"))
+                    params[flag] = params[flag] == "true"
+        if op == 29:
+            if "report_revision" in params:
+                require(re.fullmatch("[0-9]{1,12}", params["report_revision"]))
+                params["report_revision"] = int(params["report_revision"])
+            return Download.model_validate(params)
         for key in ("page", "page_size"):
             if key in params:
                 require(re.fullmatch("[0-9]{1,12}", params[key]))
                 params[key] = int(params[key])
-        return (Filter if op == 1 else Page).model_validate(params)
+        return (Filter if op == 1 else Preview if op == 16 else Page).model_validate(
+            params
+        )
     require(not params)
 
 
 def perform(s, op, rid, key, data, query):
-    if op in {1, 3, 8, 18, 21, 22}:
+    if op in {1, 3, 8, 16, 18, 21, 22, 24, 27, 28, 29}:
         return s.read(op, rid, query)
     if op in {2, 4}:
         return s.save(data.model_dump(), key, rid)
@@ -157,6 +190,10 @@ def perform(s, op, rid, key, data, query):
         return s.save_profile(data.model_dump() if op == 9 else data, key, rid)
     if op == 11:
         return s.delete_profile(rid)
+    if op == 13:
+        return s.self_check(rid, data)
+    if op in (17, 25, 26):
+        return s.gate(rid, key, op, data)
     if op == 15:
         return s.start(rid, key)
     if op == 20:
@@ -196,7 +233,7 @@ def endpoint(op):
         rid = next(iter(request.path_params.values()), None)
         key = request.headers.get("idempotency-key")
         require(not rid or ID.fullmatch(rid))
-        if op in (2, 9, 15, 20, 23):
+        if op in (2, 9, 15, 17, 20, 23, 25, 26):
             require(
                 len(request.headers.getlist("idempotency-key")) == 1
                 and key
@@ -212,9 +249,13 @@ def endpoint(op):
         if op == 19:
             return await stream(s, rid, request.headers.get("last-event-id"))
         result = await run_in_threadpool(perform, s, op, rid, key, data, query)
+        if op in (27, 29) or op == 16 and query.download:
+            return attachment(op, rid, s.cleaner.clean(result), query)
         return JSONResponse(
             s.cleaner.clean(result),
-            status_code={2: 201, 9: 201, 15: 202, 20: 202}.get(op, 200),
+            status_code={2: 201, 9: 201, 15: 202, 17: 202, 26: 202, 20: 202}.get(
+                op, 200
+            ),
         )
 
     return handle

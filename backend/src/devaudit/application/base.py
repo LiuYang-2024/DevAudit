@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from devaudit.domain.safety import Problem, digest, require
 
-from .ports import Credentials, Inputs, Store
+from .ports import Credentials, Inputs, Outbound, Store, Workflow
 
 
 class SafeErrors(AbstractContextManager):
@@ -39,6 +39,9 @@ class Context:
         vault: Credentials,
         cleaner,
         schedule,
+        transport: Outbound,
+        workflow: Workflow,
+        threshold=2,
     ):
         self.workspace = workspace
         self.store = store
@@ -46,6 +49,10 @@ class Context:
         self.vault = vault
         self.cleaner = cleaner
         self.schedule = schedule
+        self.transport = transport
+        self.workflow = workflow
+        require(threshold > 0)
+        self.threshold = threshold
 
     def project(self, tx, pid):
         return tx.get("projects", workspace_id=self.workspace, id=pid)
@@ -88,7 +95,16 @@ class Context:
             resource_id=resource,
             key=key,
             request_digest=digest(body),
-            response_status={2: 201, 9: 201, 15: 202, 20: 202, 23: 200}[op],
+            response_status={
+                2: 201,
+                9: 201,
+                15: 202,
+                17: 202,
+                25: 200,
+                26: 202,
+                20: 202,
+                23: 200,
+            }[op],
             response_body_json=result,
             batch_id=bid,
             created_at=now(),
