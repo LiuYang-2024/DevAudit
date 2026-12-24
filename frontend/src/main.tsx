@@ -7,12 +7,13 @@ import '@fontsource/instrument-sans/latin-600.css'
 import '@fontsource/source-code-pro/latin-500.css'
 import 'material-symbols/outlined.css'
 import './styles.css'
-import { authSignal, api } from './api.ts'
-import { Icon, Skeleton, batchLink, settings, useLoad, Notice } from './ui.tsx'
+import './batch.css'
+import { authSignal } from './api.ts'
+import { Icon, batchLink, settings } from './ui.tsx'
 import { Overview } from './Overview.tsx'
 import { ProjectEditor } from './ProjectEditor.tsx'
 import { Models } from './Models.tsx'
-import { SecretDialog } from './Secrets.tsx'
+import { BatchPage } from './BatchPage.tsx'
 
 const sections = {
   workbench: '审查工作台',
@@ -21,56 +22,6 @@ const sections = {
   report: '验收报告',
 }
 type Section = keyof typeof sections
-function Placeholder({ p, b, tab }: { p: string; b: string; tab: Section }) {
-  const result = useLoad((signal) => api.batch(b, signal))
-  const [refill, setRefill] = useState(false)
-  const data = result.data
-  if (result.loading) return <Skeleton />
-  if (result.error || !data || data.project_id !== p || data.batch_id !== b)
-    return (
-      <Notice>
-        {result.error || '资源不可见。'} <button onClick={result.refresh}>刷新</button>
-      </Notice>
-    )
-  const roles = data.missing_roles ?? []
-  const canRefill =
-    roles.length > 0 &&
-    !data.cancel_requested &&
-    ['WAITING_HUMAN', 'DYNAMIC_TESTING'].includes(data.status)
-  return (
-    <section className="panel stack">
-      <h1>{sections[tab]}</h1>
-      <p>
-        批次 <code>{b}</code> · 冻结版本 <code>{data.version_ref}</code> · {data.environment} ·{' '}
-        {data.status}
-      </p>
-      <p>此页面将在后续阶段开放。</p>
-      {data.error_code && <Notice>{data.error_code}</Notice>}
-      {canRefill && (
-        <div className="row">
-          待补凭证 · {roles.join('、')}
-          <button onClick={() => setRefill(true)}>补填批次凭证</button>
-        </div>
-      )}
-      {canRefill && refill && (
-        <SecretDialog
-          binding={{ scope: 'target', batch_id: b, roles }}
-          close={() => setRefill(false)}
-          done={() => {
-            setRefill(false)
-            result.refresh()
-          }}
-        />
-      )}
-      <div className="row">
-        <a className="btn" href="#/">
-          返回项目总览
-        </a>
-        <button onClick={result.refresh}>刷新</button>
-      </div>
-    </section>
-  )
-}
 function subscribe(handler: () => void) {
   authSignal.addEventListener('abort', handler)
   return () => authSignal.removeEventListener('abort', handler)
@@ -174,13 +125,13 @@ function App() {
             本机管理员
           </span>
         </header>
-        <main key={route} className="page stack">
+        <main key={route} className={tab ? 'batch' : 'page stack'}>
           {models ? (
             <Models />
           ) : create || edit ? (
             <ProjectEditor id={edit} />
           ) : p && b && tab ? (
-            <Placeholder p={p} b={b} tab={tab} />
+            <BatchPage p={p} b={b} tab={tab} />
           ) : (
             <Overview />
           )}

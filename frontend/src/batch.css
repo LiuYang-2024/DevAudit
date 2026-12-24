@@ -1,0 +1,255 @@
+.batch {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.batch-view {
+  height: calc(100dvh - 56px);
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+.batch-head,
+.plan-info,
+.bottom-bar,
+.tools {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 24px;
+  background: white;
+  border-bottom: 1px solid #e4e4e7;
+}
+.batch-head,
+.plan-info,
+.bottom-bar {
+  flex: none;
+}
+.batch-head .between {
+  gap: 8px;
+}
+.batch-head .notice,
+.plan-info .notice,
+.bottom-bar .notice {
+  padding: 6px 12px;
+}
+.batch details > summary {
+  font-weight: 500;
+  cursor: pointer;
+  color: #475569;
+}
+.batch details[open] > summary {
+  margin-bottom: 8px;
+}
+.plan-info details[open] pre {
+  max-height: 200px;
+}
+.split {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  min-height: 320px;
+}
+.list-side {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid #e4e4e7;
+  min-height: 0;
+}
+.tools,
+.detail {
+  background: #fafafa;
+}
+.tools button.chip {
+  min-height: 26px;
+  border-color: transparent;
+}
+.tools button.chip[aria-pressed='true'] {
+  border-color: currentColor;
+}
+.tools button.chip:hover:enabled {
+  background: white;
+}
+.tools select {
+  font-size: 12px;
+  min-height: 30px;
+  padding: 4px 8px;
+}
+.list-scroll,
+.detail {
+  overflow: auto;
+  flex: 1;
+  scrollbar-gutter: stable;
+}
+.detail.stack {
+  padding: 24px;
+  gap: 24px;
+}
+.detail > * {
+  flex: none;
+}
+.record {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  align-items: flex-start;
+  gap: 6px;
+  border: 0;
+  border-radius: 0;
+  padding: 16px 24px 16px 22px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border-left: 2px solid transparent;
+  border-bottom: 1px solid #e4e4e7;
+}
+.record > * {
+  max-width: 100%;
+}
+.record strong {
+  font-size: 15px;
+  line-height: 22px;
+}
+.record[aria-pressed='true'],
+.case-row[data-active='true'] {
+  border-left-color: #0f172a;
+  background: #fafafa;
+}
+.record:focus-visible {
+  outline-offset: -3px;
+}
+.evidence-tabs {
+  display: flex;
+  gap: 16px;
+  border-bottom: 1px solid #e4e4e7;
+  overflow-x: auto;
+}
+.evidence-tabs button {
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  color: #52525b;
+  padding: 4px 0 8px;
+}
+.evidence-tabs button[aria-pressed='true'] {
+  color: #0f172a;
+  border-bottom-color: currentColor;
+}
+.evidence-tabs button:focus-visible {
+  outline-offset: -2px;
+}
+.paper {
+  padding: 16px;
+  background: white;
+  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+  min-width: 0;
+}
+.batch pre {
+  font:
+    500 12px/1.65 'Source Code Pro',
+    monospace;
+  overflow: auto;
+  white-space: pre;
+  max-height: 45dvh;
+  tab-size: 2;
+}
+.yaml-key {
+  color: #3730a3;
+}
+.batch .sheet {
+  width: min(100%, 1100px);
+  margin: 0 auto;
+  padding: 24px;
+}
+.bottom-bar {
+  border-top: 1px solid #e4e4e7;
+  border-bottom: 0;
+}
+.sheet .bottom-bar {
+  position: sticky;
+  bottom: 0;
+}
+.batch input[type='radio'] {
+  min-height: 16px;
+  width: 16px;
+  accent-color: #0f172a;
+}
+.batch .compact td,
+.batch .compact th {
+  min-width: 92px;
+  padding: 8px 12px;
+}
+.plan-split {
+  grid-template-columns: minmax(300px, 36%) minmax(0, 1fr);
+}
+.case-row {
+  display: flex;
+  align-items: center;
+  padding-left: 20px;
+  gap: 12px;
+  border-left: 2px solid transparent;
+  border-bottom: 1px solid #e4e4e7;
+}
+.case-row .record {
+  padding-inline: 0 16px;
+  min-width: 0;
+  border: 0;
+}
+.case-row .record:not(:hover) {
+  background: transparent;
+}
+.batch .recommendation {
+  font-size: 15px;
+  padding: 10px 16px;
+}
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  border-block: 1px solid #e4e4e7;
+}
+.metrics > div {
+  padding: 16px;
+}
+.metrics h2 {
+  font-size: 28px;
+}
+@media (max-width: 850px) {
+  .split {
+    display: block;
+    flex: none;
+  }
+  .list-scroll {
+    max-height: 360px;
+    flex: auto;
+  }
+  .detail.stack,
+  .batch .sheet,
+  .batch-head,
+  .plan-info,
+  .tools,
+  .bottom-bar {
+    padding: 14px;
+  }
+  .metrics > div {
+    padding: 8px;
+  }
+  .batch-view {
+    height: auto;
+    overflow: visible;
+  }
+  .list-side {
+    border: 0;
+    border-bottom: 1px solid #e4e4e7;
+  }
+  .batch .fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .batch .bottom-bar {
+    position: static;
+  }
+  .detail {
+    overflow: visible;
+  }
+}
