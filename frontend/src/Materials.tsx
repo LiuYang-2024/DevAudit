@@ -1,5 +1,12 @@
 import type { Config, Method, ScopedSample, ProbeSource, ContractProbe, RuntimeProbe } from './types.ts'
-import { methods, readonlyMethods, networkRef, loopback, type SampleRow } from './domain.ts'
+import {
+  allowsOpenapiUrl,
+  methods,
+  readonlyMethods,
+  networkRef,
+  loopback,
+  type SampleRow,
+} from './domain.ts'
 import { RoleEditor } from './Secrets.tsx'
 import { Notice } from './ui.tsx'
 type Change = (patch: Partial<Config>) => void
@@ -117,7 +124,7 @@ export function Materials(props: Inputs) {
           id={key}
           aria-required={required}
           placeholder={
-            key === 'openapi_ref' && !staticOnly ? '相对路径或 HTTP(S) 地址' : '授权根相对路径'
+            key === 'openapi_ref' && allowsOpenapiUrl(c) ? '相对路径或 HTTP(S) 地址' : '授权根相对路径'
           }
           value={c[key] ?? ''}
           onChange={(e) => change({ [key]: e.target.value })}
@@ -164,7 +171,9 @@ export function Materials(props: Inputs) {
       </div>
       <p>
         {!canProbe ? '请先保存有效配置后再探测。' : ''}
-        {networkRef(c.openapi_ref) ? '远程契约必须手动探测缓存，静态扫描不联网。' : ''}{' '}
+        {allowsOpenapiUrl(c) && networkRef(c.openapi_ref)
+          ? '远程契约必须手动探测缓存，静态扫描不联网。'
+          : ''}{' '}
         两个来源独立缓存，单源不能证明一致。
       </p>
       {contract && (

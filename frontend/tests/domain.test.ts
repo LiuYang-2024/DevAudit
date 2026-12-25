@@ -95,13 +95,34 @@ test('离线 4 · CLI、MCP、代理及外部模型禁用', () => {
   for (const ai_provider_mode of ['local_cli_agent', 'http_mcp_agent', 'proxy'] as const)
     assert.ok(conflicts({ ...strict, ai_provider_mode }, local).length)
 })
-test('离线 5 · 远程契约阻断，非静态回环可用，静态仅文件', () => {
-  const c = { ...strict, openapi_ref: 'https://example.invalid/openapi.json' }
-  assert.equal(applyCorrections(c, conflicts(c, local)).openapi_ref, '')
-  const loop = { ...strict, openapi_ref: 'http://[::1]/openapi.json' }
-  assert.deepEqual(conflicts(loop, local), [])
-  assert.ok(conflicts({ ...loop, mode: 'static_only', strict_offline: false }, local).length)
-  assert.deepEqual(conflicts({ ...strict, mode: 'static_only' }, local), [])
+test('离线 5 · 声明契约仅允许本地文件，白盒和黑盒保留回环运行契约探测', () => {
+  const file: Config = {
+    ...strict,
+    ai_provider_mode: 'disabled',
+    ai_profile_id: null,
+    openapi_ref: './openapi.yaml',
+  }
+  const targets = ['http://localhost:8000', 'https://127.0.0.1', 'http://[::1]']
+  for (const mode of ['whitebox', 'blackbox', 'static_only'] as const) {
+    for (const base_url of targets) {
+      const c = { ...file, mode, base_url }
+      assert.deepEqual(validate(c, [], []), [])
+      assert.equal(serialize(c).base_url, mode === 'static_only' ? undefined : base_url)
+    }
+    for (const root of [...targets, 'https://example.invalid']) {
+      const c = { ...file, mode, openapi_ref: root + '/openapi.json' }
+      const issues = conflicts(c)
+      assert.deepEqual(
+        issues.map((i) => i.field),
+        ['openapi_ref'],
+      )
+      assert.deepEqual(validate(c, [], []), issues)
+      assert.deepEqual(applyCorrections(c, issues), { ...c, openapi_ref: '' })
+      assert.ok(!capabilities(c, true, true).can.includes('接口契约核对'))
+      const online = { ...c, strict_offline: false }
+      assert.equal(conflicts(online).length, mode === 'static_only' ? 1 : 0)
+    }
+  }
 })
 const ability = (patch: Partial<Config>, build = true) =>
   capabilities({ ...full, ...patch }, build, true)

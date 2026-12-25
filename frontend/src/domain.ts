@@ -117,6 +117,9 @@ export function loopback(raw = '') {
 }
 export const networkRef = (value?: string | null) =>
   /^(?:[a-z][\w+.-]*:\/|[\\/]{2})/i.test(value?.trim() ?? '')
+export function allowsOpenapiUrl(c: Pick<Config, 'mode' | 'strict_offline'>) {
+  return c.mode !== 'static_only' && !c.strict_offline
+}
 export function localModel(profile?: ProfileInput) {
   return (
     profile?.provider_mode === 'byom_api' &&
@@ -146,12 +149,14 @@ export function conflicts(c: ModelChoice, profile?: ProfileInput): Issue[] {
       step: 1,
       message: '目标地址仅允许 127.0.0.1、[::1] 或只解析到回环的 localhost。',
     })
-  if (networkRef(c.openapi_ref) && (c.mode === 'static_only' || (offline && !loopback(c.openapi_ref!))))
+  if (networkRef(c.openapi_ref) && !allowsOpenapiUrl(c))
     list.push({
       field: 'openapi_ref',
       step: 1,
       message:
-        c.mode === 'static_only' ? '纯静态契约仅允许本地文件。' : '严格离线请使用本地文件或回环契约。',
+        c.mode === 'static_only'
+          ? '纯静态声明契约仅允许本地文件。'
+          : '严格离线时，OpenAPI 声明契约请改用本地文件路径，不能填回环 URL。白盒和黑盒可通过回环目标根地址（base_url）探测运行契约（OP-05）。',
     })
   return list
 }
@@ -185,7 +190,7 @@ export function validate(c: Config, rows: SampleRow[], profiles: Profile[]): Iss
     !c.openapi_ref?.trim()
   )
     add('openapi_ref', '请提供 OpenAPI 或适用的源码目录')
-  if (networkRef(c.openapi_ref) && !validRoot(c.openapi_ref!))
+  if (allowsOpenapiUrl(c) && networkRef(c.openapi_ref) && !validRoot(c.openapi_ref!))
     add('openapi_ref', '契约地址需为安全的 HTTP(S) 地址')
   if (c.mode !== 'static_only') {
     if (!validRoot(c.base_url)) add('base_url', '请输入 HTTP(S) 服务根地址，不能含凭据、查询或片段')
@@ -218,8 +223,9 @@ export function capabilities(c: Config, hasBuild: boolean, hasSamples: boolean) 
   let uncertain = false,
     conditional = false
   if (c.mode !== 'blackbox' && c.source_dir) can.push('源码 AST 与路由骨架')
-  if (c.openapi_ref) can.push('接口契约核对')
-  else if (white) {
+  if (c.openapi_ref) {
+    if (allowsOpenapiUrl(c) || !networkRef(c.openapi_ref)) can.push('接口契约核对')
+  } else if (white) {
     gaps.push('缺 OpenAPI，模型与文档约束待核')
     conditional = true
   }
