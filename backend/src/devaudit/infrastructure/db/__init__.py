@@ -60,6 +60,7 @@ BOOL = {
     "is_mutating",
     "selected",
     "overrides_requirement_expectation",
+    "purged",
 }
 
 

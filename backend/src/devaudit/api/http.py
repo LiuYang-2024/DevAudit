@@ -24,6 +24,7 @@ from devaudit.application.schema import (
     Download,
     Evaluation,
     Filter,
+    GraphQuery,
     History,
     Page,
     Preview,
@@ -45,6 +46,7 @@ ROUTES = {
     12: ("GET", "/ai-profiles/detect-local"),
     14: ("PUT", "/ai-routing"),
     30: ("GET", "/projects/{project_id}/compare"),
+    31: ("GET", "/batches/{batch_id}/graph"),
     32: ("POST", "/eval/runs"),
     33: ("GET", "/eval/runs"),
     34: ("GET", "/projects/{project_id}/batches"),
@@ -172,6 +174,11 @@ def input_for(op, raw, request):
 
 def parse_query(op, r):
     params = unique(r.query_params.multi_items())
+    if op == 31:
+        if "only_broken" in params:
+            require(params["only_broken"] in ("true", "false"))
+            params["only_broken"] = params["only_broken"] == "true"
+        return GraphQuery.model_validate(params)
     if op in (1, 8, 21, 16, 29, 30, 33, 34):
         if op == 16:
             for flag in ("include_payload", "download"):
@@ -212,7 +219,7 @@ def perform(s, op, rid, key, data, query):
         return s.route(data)
     if op == 32:
         return s.evaluate_web(data, key)
-    if op in {30, 33, 34, 1, 3, 8, 16, 18, 21, 22, 24, 27, 28, 29}:
+    if op in {30, 31, 33, 34, 1, 3, 8, 16, 18, 21, 22, 24, 27, 28, 29}:
         return s.read(op, rid, query)
     if op in {2, 4}:
         return s.save(data.model_dump(), key, rid)

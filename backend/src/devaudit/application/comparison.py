@@ -97,7 +97,7 @@ def entries(tx, b, findings, cases, records, latest):
         review = latest.get(f["finding_id"], {}).get("decision")
         verified = (
             f["evidence_verified"]
-            and f["evidence_source"] != "llm_proposal"
+            and f["evidence_source"] not in ("llm_proposal", "code_rag", "graph_rag")
             and review not in ("approve_exception", "mark_false_positive")
         )
         result.append(

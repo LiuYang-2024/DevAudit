@@ -43,6 +43,16 @@ def trim_business(tx, batch):
     bid = batch["id"]
     tx.delete("batch_events", batch_id=bid)
     tx.delete("idempotency_keys", batch_id=bid)
+    tx.delete("code_chunks", batch_id=bid)
+    for g in tx.rows("batch_graphs", batch_id=bid):
+        graph_data = g["graph_json"]
+        trimmed_nodes = [dict(n, snippet=None) for n in graph_data.get("nodes", [])]
+        tx.update(
+            "batch_graphs",
+            {"batch_id": bid},
+            graph_json=dict(graph_data, nodes=trimmed_nodes),
+            purged=True,
+        )
     for row in tx.rows("execution_attempts", batch_id=bid):
         tx.update(
             "execution_attempts",
@@ -56,6 +66,13 @@ def trim_business(tx, batch):
         links = pick(payload, "attempt_id test_case_id")
         if "primary_attempt_id" in payload:
             links["primary_attempt_id"] = payload["primary_attempt_id"]
+        if payload.get("graph_node_id"):
+            links["graph_node_id"] = payload["graph_node_id"]
+        if payload.get("retrieved_chunks"):
+            links["retrieved_chunks"] = [
+                dict(ch, summary=None, purged=True)
+                for ch in payload["retrieved_chunks"]
+            ]
         tx.update(
             "findings",
             {"id": row["id"]},

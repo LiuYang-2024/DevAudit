@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from devaudit.domain.safety import Problem, digest, require
 
-from .ports import Credentials, Inputs, Outbound, Store, Workflow
+from .ports import Chunker, Credentials, GraphEngine, Inputs, Outbound, Store, Workflow
 
 
 class SafeErrors(AbstractContextManager):
@@ -32,8 +32,17 @@ def pick(record, fields):
 
 def request_digest(op, body):
     # Keep old successful receipts replayable across the schema upgrade.
-    if op == 2 and body.get("manual_api_doc_path") is None:
-        body = {k: v for k, v in body.items() if k != "manual_api_doc_path"}
+    if op == 2:
+        cleaned = body.copy()
+        if cleaned.get("manual_api_doc_path") is None:
+            cleaned.pop("manual_api_doc_path", None)
+        if cleaned.get("retrieval_config") == {
+            "code_rag_enabled": False,
+            "graph_rag_enabled": False,
+            "top_k": 5,
+        }:
+            cleaned.pop("retrieval_config", None)
+        body = cleaned
     if op == 9 and body.get("provider_mode") in ("disabled", "byom_api"):
         from .schema import Profile
 
@@ -53,6 +62,8 @@ class Context:
         transport: Outbound,
         workflow: Workflow,
         threshold=2,
+        chunker: Chunker | None = None,
+        graph_engine: GraphEngine | None = None,
     ):
         self.teaching_url = None
         self.teaching_pid = None
@@ -66,6 +77,8 @@ class Context:
         self.schedule = schedule
         self.transport = transport
         self.workflow = workflow
+        self.chunker = chunker
+        self.graph_engine = graph_engine
         require(threshold > 0)
         self.threshold = threshold
 

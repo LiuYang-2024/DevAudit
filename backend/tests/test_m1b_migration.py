@@ -74,7 +74,7 @@ def test_upgrade(tmp_path, populated):
             seed(db)
             prior = inventory(db)
             before = contents(db, prior)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "002_m1b")
     with closing(sqlite3.connect(dbfile)) as db:
         db.execute("pragma foreign_keys=ON")
         assert db.execute("pragma foreign_keys").fetchone() == (1,)
@@ -142,7 +142,7 @@ def test_upgrade(tmp_path, populated):
     if populated:
         with closing(sqlite3.connect(dbfile)) as db:
             assert contents(db, prior) == before
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "002_m1b")
         with closing(sqlite3.connect(dbfile)) as db:
             db.execute("insert into ai_routing values('w','p','alignment','m',1,'now')")
             db.commit()

@@ -151,3 +151,61 @@ def measured(predictions, gold, dynamic, calls=0, valid=0):
         common_breakdown=common_breakdown,
         scoring_state="scored",
     )
+
+
+def _broken_link_match(predicted, expected):
+    if predicted.get("type") != expected.get("type"):
+        return False
+    if expected.get("req_id") is not None and predicted.get("req_id") != expected["req_id"]:
+        return False
+    if (
+        expected.get("source_node_id") is not None
+        and predicted.get("source_node_id") != expected["source_node_id"]
+    ):
+        return False
+    return True
+
+
+def score_m2(
+    cross_file_results,
+    broken_links,
+    expected_broken_links,
+    fp_suppression_results,
+    *,
+    graph_enabled=True,
+):
+    """Non-circular M2 ablation metrics with explicit numerator/denominator and zero composite score."""
+    cf_num = sum(1 for r in cross_file_results if r.get("hit"))
+    cf_den = len(cross_file_results)
+
+    fp_num = sum(1 for r in fp_suppression_results if r.get("suppressed"))
+    fp_den = len(fp_suppression_results)
+
+    if graph_enabled:
+        pred_list = list(broken_links or [])
+        exp_list = list(expected_broken_links or [])
+        bl_prec_num = sum(
+            1 for p in pred_list if any(_broken_link_match(p, e) for e in exp_list)
+        )
+        bl_prec_den = len(pred_list)
+        bl_rec_num = sum(
+            1 for e in exp_list if any(_broken_link_match(p, e) for p in pred_list)
+        )
+        bl_rec_den = len(exp_list)
+    else:
+        bl_prec_num = bl_prec_den = 0
+        bl_rec_num = bl_rec_den = 0
+
+    m2_metrics = {
+        "cross_file_recall_at_k": rate(cf_num, cf_den),
+        "broken_link_precision": rate(bl_prec_num, bl_prec_den),
+        "broken_link_recall": rate(bl_rec_num, bl_rec_den),
+        "rag_fp_suppression_rate": rate(fp_num, fp_den),
+    }
+    m2_breakdown = {
+        "cross_file_recall_at_k": {"numerator": cf_num, "denominator": cf_den},
+        "broken_link_precision": {"numerator": bl_prec_num, "denominator": bl_prec_den},
+        "broken_link_recall": {"numerator": bl_rec_num, "denominator": bl_rec_den},
+        "rag_fp_suppression_rate": {"numerator": fp_num, "denominator": fp_den},
+    }
+    return {"m2_metrics": m2_metrics, "m2_breakdown": m2_breakdown}

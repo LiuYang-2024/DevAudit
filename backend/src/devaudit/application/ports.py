@@ -39,12 +39,50 @@ class Outbound(Protocol):
         self, method: str, path: str, status: int, expected: list[int]
     ) -> bool: ...
     def envelope(self, profile: dict, strict: bool, prompt: str | dict) -> dict: ...
+    def embedding_envelope(
+        self, profile: dict, strict: bool, texts: list[str]
+    ) -> dict: ...
     async def generate(
         self, profile: dict, strict: bool, envelope: dict, key: str | None
     ) -> dict: ...
+    async def embed(
+        self, profile: dict, strict: bool, envelope: dict, key: str | None
+    ) -> list[list[float]]: ...
     async def target(
         self, base: str, case: dict, path: str, auth: dict | None, key: str | None
     ) -> tuple[int, str, bytes]: ...
+
+
+class Chunker(Protocol):
+    def extract(
+        self, files: dict, routes: dict, cleaner, max_chunks: int = 2000
+    ) -> tuple[list[dict], int, int]: ...
+
+
+class GraphEngine(Protocol):
+    def build(
+        self,
+        facts: dict,
+        config: dict,
+        *,
+        chunks: list[dict] | None = None,
+        retrieval_hits: dict | None = None,
+        test_cases: list[dict] | None = None,
+        attempts: list[dict] | None = None,
+        findings: list[dict] | None = None,
+        is_dynamic: bool = False,
+        cleaner=None,
+    ) -> dict: ...
+    def filter_snapshot(
+        self,
+        graph_json: dict,
+        broken_links: list[dict],
+        stats: dict,
+        *,
+        kind: str | None = None,
+        only_broken: bool = False,
+        req_id: str | None = None,
+    ) -> dict: ...
 
 
 class Workflow(Protocol):

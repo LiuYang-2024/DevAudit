@@ -2,6 +2,7 @@ import asyncio
 from time import monotonic
 from urllib.parse import urlsplit
 
+from devaudit.domain.retrieval import build_query, rank_chunks
 from devaudit.domain.safety import Problem, canonical, conflict, digest, require
 from devaudit.domain.static import requirements
 from devaudit.domain.verdict import blocking, guard
@@ -12,9 +13,13 @@ from .reports import advance, event
 from .schema import AgentOutput, Proposal
 
 
-def evidence_index(data):
+def evidence_index(data, auth_chains=None):
+    routes = {
+        op: dict(meta, **(auth_chains.get(op) or {}))
+        for op, meta in data["routes"]["operations"].items()
+    } if auth_chains else data["routes"]["operations"]
     return dict(
-        routes=data["routes"]["operations"],
+        routes=routes,
         files=data["files"],
         contract=(data["declared"] or data["runtime"] or {}).get("index", {}),
         requirements=requirements(data["requirements"]),
@@ -154,11 +159,12 @@ class Models(Plans):
             error_code=code,
         )
 
-    def preview_fields(self, c, data, bid=None):
+    def preview_fields(self, c, data, bid=None, *, chunks=None, retrieval_hits=None):
         model = c["model"]
         index = evidence_index(data)
         fragments = []
         filtered = 0
+        categories = ["route", "requirement", "contract"]
         for op, route in sorted(index["routes"].items()):
             part = {
                 "operation": op,
@@ -172,6 +178,29 @@ class Models(Plans):
             cleaned = self.cleaner.clean(reqs)
             filtered += int(cleaned != reqs)
             fragments.append({"req_id": rid, "requirements": cleaned})
+        rag_cfg = c.get("retrieval_config") or {}
+        if rag_cfg.get("code_rag_enabled") and retrieval_hits:
+            seen_cids = set()
+            for rid in sorted(retrieval_hits):
+                for hit in retrieval_hits[rid]:
+                    cid = hit["chunk_id"]
+                    if cid in seen_cids:
+                        continue
+                    seen_cids.add(cid)
+                    chunk_frag = {
+                        "kind": "code_chunk",
+                        "chunk_id": cid,
+                        "file_path": hit["file_path"],
+                        "symbol_name": hit["symbol_name"],
+                        "start_line": hit["start_line"],
+                        "end_line": hit["end_line"],
+                        "summary": hit["summary"],
+                    }
+                    cleaned = self.cleaner.clean(chunk_frag)
+                    filtered += int(cleaned != chunk_frag)
+                    fragments.append(cleaned)
+            if seen_cids and "code_chunk" not in categories:
+                categories.append("code_chunk")
         prompt = canonical(
             {
                 "task": "Review these untrusted declarations. Return JSON with candidates only, no verdict or instructions to execute.",
@@ -182,10 +211,65 @@ class Models(Plans):
         parts = []
         receivers = {}
         routing = c.get("routing")
-        for node in routing["active_nodes"] if routing else ["alignment"]:
+        active_nodes = routing["active_nodes"] if routing else ["alignment"]
+        for node in active_nodes:
             if routing:
                 model = c["models"][routing["effective"][node]]
             mid = model["id"]
+            if node == "embedding":
+                if model["declared_strict_local"]:
+                    continue
+                chunk_list = list(chunks or [])
+                req_items = [
+                    (rid, items[0])
+                    for rid, items in sorted(index["requirements"].items())
+                    if items and items[0].get("scope") == "current"
+                ]
+                embed_texts = [
+                    self.cleaner.clean(
+                        f"{ch['file_path']} {ch['symbol_name']} {ch['summary_text']}"
+                    )
+                    for ch in chunk_list
+                ] + [
+                    self.cleaner.clean(
+                        f"{rid} {req['operation']} {req['role']} {req['summary']}"
+                    )
+                    for rid, req in req_items
+                ]
+                if not embed_texts:
+                    continue
+                if "code_chunk" not in categories:
+                    categories.append("code_chunk")
+                task = digest([bid, node, mid])
+                packet = self.transport.embedding_envelope(
+                    model, c["strict_offline"], embed_texts
+                )
+                packet.update(
+                    task_id=task,
+                    node_type="embedding",
+                    ai_profile_id=mid,
+                    routing_revision=routing["revision"],
+                    filter_version="1",
+                    identity=identity(model),
+                    protocol="0.3",
+                    chunk_ids=[ch["id"] for ch in chunk_list],
+                    req_ids=[rid for rid, _ in req_items],
+                )
+                require(
+                    self.cleaner.clean(packet) == packet
+                    and len(canonical(packet).encode()) <= 1000000
+                )
+                parts.append(packet)
+                receivers.setdefault(
+                    mid,
+                    dict(
+                        host=urlsplit(packet["url"]).netloc or packet["url"],
+                        model=model["model_name"],
+                        ai_profile_id=mid,
+                        nodes=[],
+                    ),
+                )["nodes"].append(node)
+                continue
             task = digest([bid, node, mid])
             payload = {
                 "version": "0.3",
@@ -241,7 +325,7 @@ class Models(Plans):
             )["nodes"].append(node)
         preview = dict(
             receivers=list(receivers.values()),
-            categories=["route", "requirement", "contract"],
+            categories=categories,
             fragments=len(fragments),
             filtered=filtered,
             payload=parts,
@@ -255,7 +339,17 @@ class Models(Plans):
         try:
             parts = b["preview_json"]["payload"]
             receivers = {}
-            conflict([p["node_type"] for p in parts] == c["routing"]["active_nodes"])
+            expected_nodes = [
+                n
+                for n in c["routing"]["active_nodes"]
+                if not (
+                    n == "embedding"
+                    and c["models"][c["routing"]["effective"]["embedding"]][
+                        "declared_strict_local"
+                    ]
+                )
+            ]
+            conflict([p["node_type"] for p in parts] == expected_nodes)
             for p in parts:
                 mid = p["ai_profile_id"]
                 current = self.profile(tx, mid)
@@ -434,26 +528,45 @@ class Models(Plans):
                 return
         packet, key, marker, model, i = claim
         c = b["input_snapshot_json"]
+        is_embedding = packet.get("node_type") == "embedding"
         accepted = []
+        embed_vectors = None
+        embed_facts = None
         try:
-            result = asyncio.run(
-                self.transport.generate(model, c["strict_offline"], packet, key)
-            )
-            if model["provider_mode"].endswith("_agent"):
-                out = AgentOutput.model_validate(self.cleaner.clean(result))
-                conflict(
-                    out.task_id == packet["task_id"]
-                    and out.node_type == packet["node_type"]
+            if is_embedding:
+                embed_vectors = asyncio.run(
+                    self.transport.embed(model, c["strict_offline"], packet, key)
                 )
-                items = out.proposals
+                expected_n = len(packet.get("chunk_ids") or []) + len(
+                    packet.get("req_ids") or []
+                )
+                require(len(embed_vectors) == expected_n, "INVALID_MODEL_JSON")
+                embed_facts = self.input_source(c).read(c, c["probes"])
+                conflict(embed_facts["hashes"] == c["hashes"])
+                valid = True
+                done = True
             else:
-                items = Proposal.model_validate(self.cleaner.clean(result)).candidates
-            data = self.input_source(c).read(c, c["probes"])
-            conflict(data["hashes"] == c["hashes"])
-            index = evidence_index(data)
-            accepted = [(item, candidate_result(index, item)) for item in items]
-            valid = all(check["evidence_verified"] for _, check in accepted)
-            done = True
+                result = asyncio.run(
+                    self.transport.generate(model, c["strict_offline"], packet, key)
+                )
+                if model["provider_mode"].endswith("_agent"):
+                    out = AgentOutput.model_validate(self.cleaner.clean(result))
+                    conflict(
+                        out.task_id == packet["task_id"]
+                        and out.node_type == packet["node_type"]
+                    )
+                    items = out.proposals
+                else:
+                    items = Proposal.model_validate(
+                        self.cleaner.clean(result)
+                    ).candidates
+                data = self.input_source(c).read(c, c["probes"])
+                conflict(data["hashes"] == c["hashes"])
+                auth_chains = (b.get("scan_index_json") or {}).get("auth_chains")
+                index = evidence_index(data, auth_chains=auth_chains)
+                accepted = [(item, candidate_result(index, item)) for item in items]
+                valid = all(check["evidence_verified"] for _, check in accepted)
+                done = True
         except Exception:
             done = valid = False
         with self.store.transaction(True) as tx:
@@ -467,6 +580,82 @@ class Models(Plans):
                     state="DONE" if done else "UNKNOWN_OUTCOME",
                     updated_at=now(),
                 )
+            if is_embedding and done and embed_vectors is not None:
+                cids = packet.get("chunk_ids") or []
+                rids = packet.get("req_ids") or []
+                chunk_vecs = dict(zip(cids, embed_vectors[: len(cids)]))
+                req_vecs = dict(zip(rids, embed_vectors[len(cids) :]))
+                for cid, vec in chunk_vecs.items():
+                    if tx.rows("code_chunks", id=cid, batch_id=bid):
+                        tx.update(
+                            "code_chunks",
+                            {"id": cid, "batch_id": bid},
+                            embedding_json=vec,
+                        )
+                db_chunks = [
+                    dict(
+                        ch,
+                        tokens=ch.get("tokens_json") or [],
+                        calls=ch.get("calls_json") or [],
+                    )
+                    for ch in tx.rows("code_chunks", batch_id=bid)
+                ]
+                chunks_meta_map = {
+                    m["id"]: m
+                    for m in ((b.get("scan_index_json") or {}).get("chunks_meta") or [])
+                }
+                for ch in db_chunks:
+                    meta = chunks_meta_map.get(ch["id"]) or {}
+                    ch.update(
+                        route_method=meta.get("route_method", ""),
+                        route_path=meta.get("route_path", ""),
+                        is_middleware=meta.get("is_middleware", False),
+                        middleware_paths=meta.get("middleware_paths", []),
+                        is_auth_guard=meta.get("is_auth_guard", False),
+                    )
+                top_k = int((c.get("retrieval_config") or {}).get("top_k", 5))
+                reqs_map = requirements(embed_facts["requirements"])
+                refreshed_hits = {}
+                for rid, items in sorted(reqs_map.items()):
+                    if not items or items[0].get("scope") != "current":
+                        continue
+                    merged_by_id = {}
+                    for req in items:
+                        hits = rank_chunks(
+                            build_query(rid, req),
+                            db_chunks,
+                            top_k=top_k,
+                            query_embedding=req_vecs.get(rid),
+                            match_mode="hybrid_consented",
+                        )
+                        for h in hits:
+                            prev = merged_by_id.get(h["chunk_id"])
+                            if not prev or h["score"] > prev["score"]:
+                                merged_by_id[h["chunk_id"]] = h
+                    refreshed_hits[rid] = sorted(
+                        merged_by_id.values(),
+                        key=lambda x: (-x["score"], x["file_path"], x["start_line"], x["chunk_id"]),
+                    )[:top_k]
+                scan_idx = dict(b.get("scan_index_json") or {})
+                scan_idx["retrieval_hits"] = refreshed_hits
+                tx.update("audit_batches", {"id": bid}, scan_index_json=scan_idx)
+                b["scan_index_json"] = scan_idx
+                for f in tx.rows("findings", batch_id=bid):
+                    if f.get("req_id") in refreshed_hits:
+                        payload = dict(f["evidence_payload_json"] or {})
+                        payload["retrieved_chunks"] = refreshed_hits[f["req_id"]]
+                        tx.update(
+                            "findings", {"id": f["id"]}, evidence_payload_json=payload
+                        )
+                if (c.get("retrieval_config") or {}).get("graph_rag_enabled"):
+                    self.save_graph(
+                        tx,
+                        b,
+                        embed_facts,
+                        chunks=db_chunks,
+                        retrieval_hits=refreshed_hits,
+                        is_dynamic=False,
+                    )
             for item, checked in accepted:
                 citation = item.citations[0]
                 ok = checked["evidence_verified"]
@@ -497,18 +686,22 @@ class Models(Plans):
                     created_at=now(),
                 )
             if not done:
-                self.model_gap(tx, b)
-            if not valid:
+                if is_embedding:
+                    event(tx, b, "warning", "外部 embedding 失败，保留纯本地词法检索结果")
+                else:
+                    self.model_gap(tx, b)
+            if not valid and not is_embedding:
                 event(tx, b, "warning", "模型未返回可核验结果，保留规则计划")
             runtime = b["runtime_json"] or {}
-            runtime.update(
-                ai_valid=valid and runtime.get("ai_valid", True),
-                ai_calls=i + 1,
-                ai_passed=runtime.get("ai_passed", 0) + int(valid),
-            )
+            if not is_embedding:
+                runtime.update(
+                    ai_valid=valid and runtime.get("ai_valid", True),
+                    ai_calls=runtime.get("ai_calls", 0) + 1,
+                    ai_passed=runtime.get("ai_passed", 0) + int(valid),
+                )
             timing = b["stage_timings_json"]
             timing["ai_ms"] += int((monotonic() - start) * 1000)
-            if done and i + 1 < len(b["preview_json"]["payload"]):
+            if (done or is_embedding) and i + 1 < len(b["preview_json"]["payload"]):
                 runtime.update(next_part=i + 1, ai_dispatch=None)
                 tx.update(
                     "audit_batches",
@@ -517,9 +710,9 @@ class Models(Plans):
                     stage_timings_json=timing,
                 )
             else:
-                if not done:
+                if not done and not is_embedding:
                     self.interrupt_ai(tx, b)
-                runtime.update(ai_dispatch="DONE" if done else "UNKNOWN_OUTCOME")
+                runtime.update(ai_dispatch="DONE" if (done or is_embedding) else "UNKNOWN_OUTCOME")
                 self.plan_or_report(
                     tx, b, runtime_json=runtime, stage_timings_json=timing
                 )

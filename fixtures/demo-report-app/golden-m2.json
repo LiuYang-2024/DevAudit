@@ -1,0 +1,56 @@
+[
+  {
+    "id": "CP-M2-01",
+    "kind": "cross_file_retrieval",
+    "req_id": "REQ-M2-01",
+    "operation": "GET /reports/archive",
+    "role": "admin",
+    "summary": "仅管理员可归档报表，需调用跨文件 archive_report_guard 归档权限服务函数",
+    "expected_file": "service.py",
+    "expected_symbol": "service.archive_report_guard"
+  },
+  {
+    "id": "CP-M2-02",
+    "kind": "fp_suppression",
+    "samples": [
+      {
+        "operation": "GET /reports/{report_id}/summary",
+        "file": "api/report.py",
+        "line": 28,
+        "quote": "summary",
+        "req_id": "REQ-006",
+        "claim": "missing_role"
+      },
+      {
+        "operation": "GET /admin/audit-logs",
+        "file": "api/audit.py",
+        "line": 5,
+        "quote": "audit_logs",
+        "req_id": "REQ-005",
+        "claim": "missing_role"
+      }
+    ]
+  },
+  {
+    "id": "CP-M2-03",
+    "kind": "broken_link_analysis",
+    "probe_unimplemented_op": {
+      "operation": "GET /reports/archive",
+      "req_id": "REQ-M2-01",
+      "role": "admin"
+    },
+    "expected_broken_links": [
+      {
+        "type": "restricted_untested",
+        "req_id": "REQ-003"
+      },
+      {
+        "type": "op_unimplemented",
+        "source_node_id": "op:GET /reports/archive"
+      }
+    ],
+    "forbidden_future_req_ids": [
+      "REQ-010"
+    ]
+  }
+]

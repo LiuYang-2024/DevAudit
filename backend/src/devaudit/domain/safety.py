@@ -47,6 +47,20 @@ RISK = re.compile(r"""(?ix)
 """)
 
 
+SAFE_META_KEYS = frozenset(
+    {
+        "requires_secret",
+        "graph_ready",
+        "has_broken_link",
+        "purged",
+        "code_rag_enabled",
+        "graph_rag_enabled",
+        "is_auth_guard",
+        "comparable",
+    }
+)
+
+
 class Sanitizer:
     def __init__(self):
         self.known = frozenset()
@@ -61,7 +75,7 @@ class Sanitizer:
             return {
                 self.clean(str(k), depth + 1): "***"
                 if KEY.fullmatch(str(k))
-                and not (str(k) == "requires_secret" and isinstance(v, bool))
+                and not (str(k) in SAFE_META_KEYS and isinstance(v, (bool, int)))
                 else self.clean(v, depth + 1)
                 for k, v in value.items()
             }
