@@ -1,11 +1,12 @@
 from collections import Counter, defaultdict
 
-from devaudit.domain.evidence import primary_attempt, runtime_fields
+from devaudit.domain.evidence import primary_attempt, runtime_fields, blackbox, BOUNDARY
 from devaudit.domain.graph_rules import empty_stats
 from devaudit.domain.safety import conflict, require
 from devaudit.domain.verdict import MATCH, VERDICTS, delivery
 
-from . import comparison
+from . import comparison, memory
+from devaudit.domain.memory import DECISIONS
 from .base import now, pick, uid
 from .projects import DEFAULT_RETRIEVAL, Projects
 from .purge import trim_report
@@ -32,7 +33,7 @@ def finding_view(f):
         finding_id=f["id"],
         **pick(
             f,
-            "checkpoint_id req_id title category severity is_blocking verdict evidence_source evidence_scope location_ref path_valid symbol_aligned evidence_support evidence_verified next_action",
+            "memory_rule_id applied_memory_decision checkpoint_id req_id title category severity is_blocking verdict evidence_source evidence_scope location_ref path_valid symbol_aligned evidence_support evidence_verified next_action",
         ),
     )
 
@@ -41,7 +42,7 @@ def reviews(tx, fid):
     return [
         pick(
             x,
-            "finding_id attempt_id report_revision decision reason reviewer created_at",
+            "finding_id attempt_id report_revision decision reason reviewer created_at promote_to_memory",
         )
         for x in tx.rows("human_reviews", finding_id=fid)
     ]
@@ -129,14 +130,38 @@ class EvidenceLinks:
 def finding_views(tx, b, cases, records):
     links = EvidenceLinks(cases, records)
     build = b["build_manifest_json"]["build_consistency"]
-    return [
+    entries = [
         links.project(finding_view(f), build, f["evidence_payload_json"])
         for f in tx.rows("findings", batch_id=b["id"])
     ]
 
+    eligible = (
+        memory.candidates(tx, b)
+        if b["status"] in ("REPORT_READY", "REPORT_GENERATING")
+        else {}
+    )
+    for entry in entries:
+        entry["memory_eligible"] = entry["finding_id"] in eligible
+    return (
+        list(map(blackbox, entries))
+        if b["input_snapshot_json"].get("mode") == "blackbox"
+        else entries
+    )
+
 
 def report_view(tx, report):
     """Repair legacy attribution at read time, retaining this revision's facts."""
+    config = tx.get("audit_batches", id=report["batch_id"])["input_snapshot_json"]
+    report = dict(
+        report, mode=config.get("mode"), memory_hits=report.get("memory_hits", [])
+    )
+    if config.get("mode") == "blackbox":
+        return dict(
+            report,
+            mode="blackbox",
+            observation_boundary=BOUNDARY,
+            entries=list(map(blackbox, report["entries"])),
+        )
     build = report["build_consistency"]
     if build == MATCH:
         return report
@@ -172,7 +197,7 @@ def report_view(tx, report):
     }
 
 
-class Reports(Projects):
+class Reports(memory.Management, Projects):
     def save_graph(
         self,
         tx,
@@ -198,7 +223,9 @@ class Reports(Projects):
                 for ch in tx.rows("code_chunks", batch_id=bid)
             ]
         if retrieval_hits is None:
-            retrieval_hits = (b.get("scan_index_json") or {}).get("retrieval_hits") or {}
+            retrieval_hits = (b.get("scan_index_json") or {}).get(
+                "retrieval_hits"
+            ) or {}
         findings = tx.rows("findings", batch_id=bid)
         cases = tx.rows("test_cases", batch_id=bid)
         records = attempts(tx, bid)
@@ -232,9 +259,7 @@ class Reports(Projects):
             node_id = f"fnd:{f['id']}"
             if payload.get("graph_node_id") != node_id:
                 payload["graph_node_id"] = node_id
-                tx.update(
-                    "findings", {"id": f["id"]}, evidence_payload_json=payload
-                )
+                tx.update("findings", {"id": f["id"]}, evidence_payload_json=payload)
         return built.get("auth_chains") or {}
 
     def graph(self, tx, bid, query):
@@ -346,8 +371,17 @@ class Reports(Projects):
                 "cross_verify": payload.get("cross_verify"),
             }
         )
-        return links.project(
+        detail["memory_eligible"] = b[
+            "status"
+        ] == "REPORT_READY" and fid in memory.candidates(tx, b)
+        detail = links.project(
             detail, b["build_manifest_json"]["build_consistency"], payload
+        )
+
+        return (
+            blackbox(detail)
+            if b["input_snapshot_json"].get("mode") == "blackbox"
+            else detail
         )
 
     def read_e2e_artifact(self, bid, aid):
@@ -355,7 +389,9 @@ class Reports(Projects):
             self.batch(tx, bid)
             row = tx.get("e2e_artifacts", id=aid, batch_id=bid)
             require(
-                not row["purged"] and row["rel_path"] and getattr(self, "e2e_runner", None),
+                not row["purged"]
+                and row["rel_path"]
+                and getattr(self, "e2e_runner", None),
                 "NOT_FOUND",
                 404,
                 "资源不可见",
@@ -373,6 +409,12 @@ class Reports(Projects):
         all_records = attempts(tx, bid)
         records = [a for a in all_records if a["runner"] == "httpx"]
         cases = tx.rows("test_cases", batch_id=bid)
+        if (
+            b["status"] == "REPORT_GENERATING"
+            and rev == 1
+            and b["project_id"] != self.eval_pid
+        ):
+            memory.freeze(tx, b, self.workspace)
         entries = finding_views(tx, b, cases, records)
         history = [
             r
@@ -408,6 +450,15 @@ class Reports(Projects):
         )
         report = dict(
             batch_id=bid,
+            mode=b["input_snapshot_json"]["mode"],
+            memory_hits=[
+                dict(
+                    **pick(e, "finding_id memory_rule_id applied_memory_decision"),
+                    effective=e["finding_id"] not in latest,
+                )
+                for e in entries
+                if e["memory_rule_id"]
+            ],
             report_revision=rev,
             delivery_recommendation=advice,
             delivery_reasons=reasons,
@@ -440,6 +491,8 @@ class Reports(Projects):
             entries=entries,
             reviews=history,
         )
+        if report["mode"] == "blackbox":
+            report["observation_boundary"] = BOUNDARY
         if (b["runtime_json"] or {}).get("purge_state"):
             # The deleted temporary index included requirements without findings.
             previous = tx.get(
@@ -494,6 +547,8 @@ class Reports(Projects):
 
     def review(self, fid, key, request):
         body = request.model_dump()
+        if not request.promote_to_memory:
+            body.pop("promote_to_memory")
         with self.store.transaction(True) as tx:
             f, b = self.finding(tx, fid)
             if replay := self.replay(tx, 23, fid, key, body):
@@ -502,6 +557,13 @@ class Reports(Projects):
             resolve = decision == "resolve_unknown_outcome"
             attempt = f["evidence_payload_json"].get("attempt_id")
             ready = b["status"] == "REPORT_READY"
+            require(
+                request.reason.strip()
+                and self.cleaner.clean(request.reason) == request.reason
+            )
+            if request.promote_to_memory:
+                self.ordinary(b["project_id"])
+                require(ready and decision in DECISIONS and not attempt)
             if ready:
                 require(
                     request.expected_report_revision
@@ -547,18 +609,21 @@ class Reports(Projects):
                     )
                 else:
                     conflict(f["verdict"] == "fail_confirmed")
+            review_id = uid()
             tx.insert(
                 "human_reviews",
-                id=uid(),
+                id=review_id,
                 finding_id=fid,
                 attempt_id=request.attempt_id,
                 decision=decision,
                 reason=request.reason,
                 reviewer="local_admin",
-                promote_to_memory=False,
+                promote_to_memory=request.promote_to_memory,
                 created_at=now(),
                 report_revision=b["report_revision"] + 1 if ready else None,
             )
+            if request.promote_to_memory:
+                mid = memory.promote(tx, b, self.workspace, fid, review_id, decision)
             result = (
                 self.publish(tx, b)
                 if ready
@@ -568,4 +633,6 @@ class Reports(Projects):
                     "batch_status": b["status"],
                 }
             )
+            if request.promote_to_memory:
+                result["memory_rule_id"] = mid
             return self.receipt(tx, 23, fid, key, body, result, b["id"])

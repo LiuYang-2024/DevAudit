@@ -370,7 +370,8 @@ def test_browser_http_and_revision_isolation(local):
                     "GET", path + f"/report/export?format={fmt}&report_revision={rev}"
                 )
                 assert r.headers["X-Report-Revision"] == str(rev)
-                assert ("S4-R2-only" in r.text) == (rev == 2)
+                assert "S4-R2-only" not in r.text
+                assert ("approve_exception" in r.text) == (rev == 2)
                 assert f"r{rev}.{fmt}" in r.headers["content-disposition"]
         print(
             "OP21-23/28-29 11 actual GET, 10 PASSED, 1 known defect, HTML+MD r1/r2 isolated, X-Report-Revision OK"

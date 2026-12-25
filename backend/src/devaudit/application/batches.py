@@ -10,7 +10,14 @@ from devaudit.domain.verdict import blocking, cap_verdict, manifest
 from . import comparison, web
 from .base import now, pick, uid
 from .execution import Execution, settle_attempts
-from .plans import build_e2e_plan, export_state, missing_roles, missing_roles_e2e, plan_digest, view_case
+from .plans import (
+    build_e2e_plan,
+    export_state,
+    missing_roles,
+    missing_roles_e2e,
+    plan_digest,
+    view_case,
+)
 from .projects import DEFAULT_RETRIEVAL, profile_view
 from .reports import advance, attempts, counts, event, finding_views, report_view
 from .schema import ACTIVE, FINAL, READ
@@ -153,6 +160,10 @@ class Service(Execution):
             ),
             **pick(c, "mode environment target_base_url ai_profile_id"),
             **pick(b["build_manifest_json"], "build_consistency contract_consistency"),
+            blackbox_policy=c.get("blackbox_policy"),
+            login_exchange_roles=[
+                a["role"] for a in c.get("auth_profiles", []) if a.get("login_exchange")
+            ],
             counts=counts(tx, bid),
             error_code=b["error_summary"],
         )
@@ -239,7 +250,15 @@ class Service(Execution):
             if op == 22:
                 return self.detail(tx, resource)
             if op == 31:
-                return self.graph(tx, resource, query)
+                from devaudit.domain.evidence import scoped_graph
+
+                graph = self.graph(tx, resource, query)
+                if (
+                    self.batch(tx, resource)["input_snapshot_json"].get("mode")
+                    == "blackbox"
+                ):
+                    return scoped_graph(graph)
+                return graph
             b = self.batch(tx, resource)
             if op == 16:
                 return self.preview(b, query)
@@ -343,6 +362,11 @@ class Service(Execution):
             probes=probes,
             model=model,
         )
+        exchange_roles = [
+            a["role"] for a in c["auth_profiles"] if a.get("login_exchange")
+        ]
+        if exchange_roles:
+            snapshot["login_exchange_roles"] = exchange_roles
         m2_active = frozen_rcfg["code_rag_enabled"] or frozen_rcfg["graph_rag_enabled"]
         m3_active = bool(
             c.get("linter_enabled")
@@ -427,7 +451,11 @@ class Service(Execution):
         linter_findings = []
         linter_warnings = []
         linter_ms = None
-        if c.get("linter_enabled") and getattr(self, "linter", None) and facts.get("linter_config") is not None:
+        if (
+            c.get("linter_enabled")
+            and getattr(self, "linter", None)
+            and facts.get("linter_config") is not None
+        ):
             l_start = monotonic()
             lint_res = self.linter.check(
                 facts["linter_config"], facts["files"], c.get("source_dir")
@@ -469,7 +497,9 @@ class Service(Execution):
                     location_ref=f"{v['file']}:{v['line']}-{v['line']}",
                     path_valid=line_ok,
                     symbol_aligned=None,
-                    evidence_support="supported_by_fact" if line_ok else "unverified_semantic",
+                    evidence_support="supported_by_fact"
+                    if line_ok
+                    else "unverified_semantic",
                     evidence_verified=line_ok,
                     evidence_payload_json={
                         "check": "architecture",
@@ -599,7 +629,9 @@ class Service(Execution):
                 query_vecs = {}
                 active_match_mode = "lexical_ast"
                 if rcfg.get("retrieval_mode") == "hybrid_local":
-                    emb_id = (c.get("routing") or {}).get("effective", {}).get("embedding")
+                    emb_id = (
+                        (c.get("routing") or {}).get("effective", {}).get("embedding")
+                    )
                     emb_model = (c.get("models") or {}).get(emb_id) if emb_id else None
                     if emb_model and emb_model["declared_strict_local"]:
                         try:
@@ -632,13 +664,19 @@ class Service(Execution):
                                 if len(vecs) == len(texts):
                                     for ch, vec in zip(chunks, vecs[: len(chunks)]):
                                         ch["embedding_json"] = vec
-                                    for (rid, _), vec in zip(cur_reqs, vecs[len(chunks) :]):
+                                    for (rid, _), vec in zip(
+                                        cur_reqs, vecs[len(chunks) :]
+                                    ):
                                         query_vecs[rid] = vec
                                     active_match_mode = "hybrid_local"
                                 else:
-                                    rag_warnings.append("本机向量维度异常，已自动降级为纯本地词法检索")
+                                    rag_warnings.append(
+                                        "本机向量维度异常，已自动降级为纯本地词法检索"
+                                    )
                         except Exception:
-                            rag_warnings.append("本机 embedding 调用失败，已自动降级为纯本地词法检索")
+                            rag_warnings.append(
+                                "本机 embedding 调用失败，已自动降级为纯本地词法检索"
+                            )
 
                 for rid, items in sorted(req_map.items()):
                     if not items or items[0].get("scope") != "current":
@@ -658,7 +696,12 @@ class Service(Execution):
                                 merged[h["chunk_id"]] = h
                     ordered_hits = sorted(
                         merged.values(),
-                        key=lambda x: (-x["score"], x["file_path"], x["start_line"], x["chunk_id"]),
+                        key=lambda x: (
+                            -x["score"],
+                            x["file_path"],
+                            x["start_line"],
+                            x["chunk_id"],
+                        ),
                     )[:top_k]
                     retrieval_hits[rid] = ordered_hits
                     has_det_route = any(
@@ -674,7 +717,9 @@ class Service(Execution):
                                 category="unverified",
                                 severity="Info",
                                 is_blocking=False,
-                                verdict=cap_verdict("insufficient_evidence", "code_rag"),
+                                verdict=cap_verdict(
+                                    "insufficient_evidence", "code_rag"
+                                ),
                                 evidence_source="code_rag",
                                 evidence_scope="Code RAG 召回为空，仅作人工排查提示，不判缺陷",
                                 location_ref=None,
@@ -711,6 +756,13 @@ class Service(Execution):
                 return
             stamp = now()
             for f in findings:
+                if b["input_snapshot_json"]["mode"] == "blackbox":
+                    f["evidence_payload_json"].update(
+                        code_location=None, locations=[], retrieved_chunks=[]
+                    )
+                    f["symbol_aligned"] = None
+                    if f["evidence_source"] != "deterministic_openapi":
+                        f["location_ref"] = None
                 tx.insert("findings", id=uid(), batch_id=bid, created_at=stamp, **f)
             if rag_enabled and chunks:
                 for ch in chunks:
@@ -828,7 +880,9 @@ class Service(Execution):
         else:
             e2e_plan = build_e2e_plan(self, c)
             if e2e_plan is not None:
-                runtime = dict(fields.get("runtime_json") or b.get("runtime_json") or {})
+                runtime = dict(
+                    fields.get("runtime_json") or b.get("runtime_json") or {}
+                )
                 runtime["e2e_plan"] = e2e_plan
                 fields["runtime_json"] = runtime
                 b["runtime_json"] = runtime
@@ -840,12 +894,9 @@ class Service(Execution):
                 plan_digest=record_plan(tx, b, b["scan_index_json"]["plan"]),
                 **fields,
             )
-        if (
-            (b["input_snapshot_json"].get("retrieval_config") or {}).get(
-                "graph_rag_enabled"
-            )
-            and b.get("scan_index_json")
-        ):
+        if (b["input_snapshot_json"].get("retrieval_config") or {}).get(
+            "graph_rag_enabled"
+        ) and b.get("scan_index_json"):
             try:
                 facts = self.input_source(b["input_snapshot_json"]).read(
                     b["input_snapshot_json"], b["input_snapshot_json"].get("probes", {})

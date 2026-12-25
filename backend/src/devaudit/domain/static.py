@@ -84,6 +84,7 @@ def reconcile(data, config):
         }[kind]
         payload = {
             "requirement": req.get("summary"),
+            "audience": req.get("role"),
             "diff": diff,
             "code_location": location if kind == "code" else None,
             "check": check,

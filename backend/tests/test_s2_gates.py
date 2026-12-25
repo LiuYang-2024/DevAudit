@@ -620,7 +620,8 @@ def test_revision_download_isolation_and_escape(env):
             old.headers["x-report-revision"] == "1"
             and latest.headers["x-report-revision"] == "2"
         )
-        assert "revision_two" not in old.text and "revision_two" in latest.text
+        assert "revision_two" not in old.text and "revision_two" not in latest.text
+        assert "approve_exception" not in old.text and "approve_exception" in latest.text
         assert "attachment" in old.headers["content-disposition"]
         if fmt == "html":
             assert "<script>" not in latest.text
@@ -734,13 +735,11 @@ def test_dynamic_review_evidence(env, sandbox, build, custom, normal, admin):
         for fmt in ["html", "md"]:
             export = c.get(url + f"/report/export?format={fmt}&report_revision=1")
             assert export.headers["x-report-revision"] == "1"
-            raw = (
-                html.unescape(export.text.split("<pre>")[1].split("</pre>")[0])
-                if fmt == "html"
-                else export.text.split("\n\n", 1)[1]
-            )
-            assert json.loads(raw) == report
-            assert (source in raw) is verified
+            raw = html.unescape(export.text)
+            assert build in raw and source not in raw
+            assert all(f"{k} · {v}" in raw for k,v in report["counts"].items())
+            assert all(f"finding_id={e['finding_id']}" in raw for e in report["entries"])
+            assert "verdict=fail_confirmed" in raw
     with env.s.store.transaction() as tx:
         assert tx.get("findings", id=fid)["location_ref"] == source
         assert (

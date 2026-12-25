@@ -43,6 +43,7 @@ def migrate(path):
 
 
 BOOL = {
+    "enabled",
     "strict_offline",
     "strong_build_check",
     "declared_strict_local",
@@ -153,9 +154,9 @@ class Transaction:
         conflict(count == 1)
 
     def delete(self, table, **criteria):
-        self.conn.execute(
+        return self.conn.execute(
             f"DELETE FROM {table} WHERE {self.where(criteria)}", list(criteria.values())
-        )
+        ).rowcount
 
 
 class Store:

@@ -85,7 +85,7 @@ def test_m3_upgrade_constraints_and_downgrade(tmp_path, populated):
             prior = inventory(db)
             before = contents(db, prior)
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "004_m3")
 
     for _ in range(2):
         with closing(sqlite3.connect(dbfile)) as db:
@@ -225,7 +225,7 @@ def test_m3_upgrade_constraints_and_downgrade(tmp_path, populated):
             assert db.execute("select count(*) from code_chunks").fetchone() == (1,)
             assert db.execute("select count(*) from batch_graphs").fetchone() == (1,)
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "004_m3")
         with closing(sqlite3.connect(dbfile)) as db:
             db.execute("pragma foreign_keys=ON")
             db.execute(
@@ -265,7 +265,7 @@ def test_m3_downgrade_blocks_all_six_hot_data_guards(tmp_path, sql):
         db.execute("pragma foreign_keys=ON")
         seed_m2(db)
         db.commit()
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "004_m3")
     with closing(sqlite3.connect(dbfile)) as db:
         db.execute("pragma foreign_keys=ON")
         db.executescript(sql)

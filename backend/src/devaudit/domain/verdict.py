@@ -169,7 +169,9 @@ def delivery(
         "user_declared_only",
     ) or contract not in (MATCH, DIFF, UNKNOWN)
     for item in entries:
-        decision = decisions.get(item["finding_id"], (0, None))[1]
+        decision = decisions.get(
+            item["finding_id"], (0, item.get("applied_memory_decision"))
+        )[1]
         value = item["verdict"]
         block = item["is_blocking"]
         if value not in VERDICTS or decision not in (

@@ -7,12 +7,12 @@ from devaudit.domain.safety import conflict, require
 from .base import pick
 
 REPORT = (
-    "batch_id report_revision delivery_recommendation delivery_reasons "
+    "mode observation_boundary batch_id report_revision delivery_recommendation delivery_reasons "
     "build_consistency contract_consistency execution_scope strict_offline "
     "requirements checkpoints findings cases counts by_status untested"
 )
 ENTRY = (
-    "finding_id checkpoint_id req_id title category severity is_blocking verdict "
+    "memory_rule_id applied_memory_decision code_location observation_boundary finding_id checkpoint_id req_id title category severity is_blocking verdict "
     "evidence_source evidence_scope location_ref path_valid symbol_aligned "
     "evidence_support evidence_verified next_action"
 )
@@ -20,13 +20,17 @@ ATTEMPT = (
     "attempt_id case_id attempt_no role is_mutating exec_status actual_status "
     "duration_ms error_code"
 )
-REVIEW = "finding_id attempt_id report_revision decision reason reviewer created_at"
+REVIEW = "finding_id attempt_id report_revision decision reason reviewer created_at promote_to_memory"
 PURGED = "详细证据已清理，仅保留摘要"
 
 
 def trim_report(report):
     # Project each historical revision independently, never join against newer reviews.
     summary = pick(report, REPORT)
+    summary["memory_hits"] = [
+        pick(h, "finding_id memory_rule_id applied_memory_decision effective")
+        for h in report.get("memory_hits", [])
+    ]
     for key, fields in (
         ("entries", ENTRY),
         ("case_attempts_summary", ATTEMPT),
@@ -34,6 +38,8 @@ def trim_report(report):
         ("exceptions", REVIEW),
     ):
         summary[key] = [pick(row, fields) for row in report.get(key, [])]
+    for entry in summary["entries"]:
+        entry["memory_eligible"] = False
     if PURGED not in summary["delivery_reasons"]:
         summary["delivery_reasons"] = [*summary["delivery_reasons"], PURGED]
     return summary

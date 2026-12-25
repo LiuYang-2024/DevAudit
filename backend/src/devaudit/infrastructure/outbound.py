@@ -3,11 +3,13 @@
 import asyncio
 import ipaddress
 import json
+import logging
+from contextvars import ContextVar
 import re
 import socket
 import ssl
 from functools import cache
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlencode
 
 import httpx
 
@@ -15,6 +17,33 @@ from devaudit.domain.safety import Problem, canonical, require
 
 from . import agents
 from .local import OFFLINE, UNSAFE, endpoint
+
+
+# HTTP core DEBUG records can include raw Set-Cookie and response headers.
+# Suppress only the current credential-bearing operation, never other tasks.
+_confidential = ContextVar("credential_request", default=False)
+
+
+def _public_record(record):
+    return not _confidential.get()
+
+
+for _name in (
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.connection",
+    "httpx",
+    "http.cookiejar",
+):
+    logging.getLogger(_name).addFilter(_public_record)
+
+
+async def private_exchange(*args, **kwargs):
+    token = _confidential.set(True)
+    try:
+        return await exchange(*args, **kwargs)
+    finally:
+        _confidential.reset(token)
 
 
 def model_endpoint(url, local):
@@ -42,7 +71,17 @@ def tls_context():
     return ctx
 
 
-async def exchange(method, url, headers, timeout, *, local=True, content=None):
+async def exchange(
+    method,
+    url,
+    headers,
+    timeout,
+    *,
+    local=True,
+    content=None,
+    limit=2_000_000,
+    declaration=None,
+):
     query = None
     if (
         local
@@ -97,11 +136,51 @@ async def exchange(method, url, headers, timeout, *, local=True, content=None):
                     r.headers.get("content-encoding", "identity").lower() == "identity",
                     UNSAFE,
                 )
+                if method != "HEAD" and "content-length" in r.headers:
+                    require(
+                        int(r.headers["content-length"]) <= limit, "RESPONSE_TOO_LARGE"
+                    )
                 data = bytearray()
                 async for chunk in r.aiter_raw():
-                    require(len(data) + len(chunk) <= 2_000_000)
+                    require(len(data) + len(chunk) <= limit, "RESPONSE_TOO_LARGE")
                     data.extend(chunk)
+                if declaration:
+                    require(200 <= r.status_code < 300)
+                    return extract_login(declaration, r.headers, data)
                 return r.status_code, r.headers.get("content-type", ""), bytes(data)
+
+
+def extract_login(d, headers, data):
+    def unique(pairs):
+        require(len(pairs) == len(dict(pairs)))
+        return dict(pairs)
+
+    name = d["extract_key"]
+    if d["extract_from"] == "json_path":
+        value = json.loads(data.decode("utf8"), object_pairs_hook=unique)
+        canonical(value)
+        for part in name.split("."):
+            require(isinstance(value, dict))
+            value = value[part]
+    elif d["extract_from"] == "header":
+        (value,) = headers.get_list(name)
+        require("," not in value)
+    else:
+        (value,) = [
+            s.split(";", 1)[0].partition("=")[2]
+            for s in headers.get_list("set-cookie")
+            if s.partition("=")[0].strip() == name
+        ]
+        require("," not in value)
+    require(
+        isinstance(value, str)
+        and value.strip()
+        and len(value) <= 8192
+        and re.fullmatch(r"[ -~]+", value)
+    )
+    if d["inject_as"] == "cookie":
+        require(not re.search(r'[;,\s"\\]', value))
+    return value
 
 
 def _extract_usage(data, preset):
@@ -114,7 +193,10 @@ def _extract_usage(data, preset):
             pt = meta.get("promptTokenCount")
             ct = meta.get("candidatesTokenCount")
             tt = meta.get("totalTokenCount")
-            if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (pt, ct, tt)):
+            if all(
+                isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                for v in (pt, ct, tt)
+            ):
                 return {
                     "prompt_tokens": pt,
                     "completion_tokens": ct,
@@ -125,7 +207,9 @@ def _extract_usage(data, preset):
     if preset == "ollama":
         pt = data.get("prompt_eval_count")
         ct = data.get("eval_count")
-        if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (pt, ct)):
+        if all(
+            isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (pt, ct)
+        ):
             return {
                 "prompt_tokens": pt,
                 "completion_tokens": ct,
@@ -138,7 +222,10 @@ def _extract_usage(data, preset):
         pt = usage.get("prompt_tokens")
         ct = usage.get("completion_tokens")
         tt = usage.get("total_tokens")
-        if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (pt, ct, tt)):
+        if all(
+            isinstance(v, int) and not isinstance(v, bool) and v >= 0
+            for v in (pt, ct, tt)
+        ):
             return {
                 "prompt_tokens": pt,
                 "completion_tokens": ct,
@@ -260,11 +347,7 @@ class OpenAICompatAdapter:
         else:
             if not urlsplit(base).path:
                 base += "/v1"
-            url = (
-                base
-                if base.endswith("/embeddings")
-                else base + "/embeddings"
-            )
+            url = base if base.endswith("/embeddings") else base + "/embeddings"
             body = {"model": model, "input": list(texts)}
         return {"url": url, "model": model, "body": body}
 
@@ -307,7 +390,10 @@ class OpenAICompatAdapter:
                 and all(
                     isinstance(vec, list)
                     and vec
-                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vec)
+                    and all(
+                        isinstance(v, (int, float)) and not isinstance(v, bool)
+                        for v in vec
+                    )
                     for vec in vectors
                 ),
                 "INVALID_MODEL_JSON",
@@ -407,6 +493,34 @@ class OpenAICompatAdapter:
             return False
         return True
 
+    async def login(self, base, declaration, values):
+        fields = declaration["body_template"]
+        body = {
+            fields["account_field"]: values["account_input"],
+            fields["pass_field"]: values["pass_input"],
+        }
+        form = declaration["content_type"] == "form"
+        content = (urlencode(body) if form else canonical(body)).encode()
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded"
+            if form
+            else "application/json"
+        }
+        try:
+            return await private_exchange(
+                "POST",
+                base + declaration["endpoint_path"],
+                headers,
+                10,
+                content=content,
+                limit=65536,
+                declaration=declaration,
+            )
+        except (TimeoutError, httpx.TimeoutException):
+            raise Problem("LOGIN_EXCHANGE_TIMEOUT", 504, "登录换取超时") from None
+        except Exception:
+            raise Problem("LOGIN_EXCHANGE_FAILED", 502, "登录换取失败") from None
+
     async def target(self, base, case, path, auth, key):
         endpoint(base, True)
         headers = {}
@@ -416,4 +530,24 @@ class OpenAICompatAdapter:
                 kind, auth["header_name"]
             )
             headers[name] = "Bearer " + key if kind == "bearer" else key
-        return await exchange(case["method"], base + path, headers, 10)
+        policy = case.get("blackbox_policy") or {}
+        try:
+            return await private_exchange(
+                case["method"],
+                base + path,
+                headers,
+                policy.get("timeout_sec", 10),
+                limit=policy.get("max_response_bytes", 2000000),
+            )
+        except (
+            httpx.ConnectError,
+            httpx.ReadError,
+            httpx.RemoteProtocolError,
+            httpx.TimeoutException,
+        ) as exc:
+            if (
+                isinstance(exc.__cause__, ssl.SSLError)
+                or "CERTIFICATE" in str(exc).upper()
+            ):
+                raise Problem("TLS_ERROR") from None
+            raise ConnectionError() from None
