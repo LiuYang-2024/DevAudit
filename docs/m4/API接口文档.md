@@ -1,7 +1,7 @@
 # API接口文档
 
-> PROJ-003 DevAudit · v0.3-M4-d1 · 待评审
-> 2026-12-25 · main@dd4e0bc · ADR-070 / ADR-071 / ADR-072 · 仅增量设计，冻结后实施。
+> PROJ-003 DevAudit · v0.3-M4-frozen · 已冻结
+> 2026-12-25 · main@dd4e0bc · ADR-070 / ADR-071 / ADR-072 · 已按 [M4设计一致性预审与裁决单](M4设计一致性预审与裁决单.md) 正式冻结。
 
 ## 1. 契约边界
 
