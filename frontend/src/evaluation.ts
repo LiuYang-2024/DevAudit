@@ -49,17 +49,39 @@ export function displayMetric(run: Run, key: Metric, common = false) {
   if (value === undefined || !Number.isFinite(value)) return '暂无数据'
   return (count ? value + ' 次' : (value * 100).toFixed(2) + '%') + unit
 }
+export function runScope(run: Run) {
+  const s = run.experiment_snapshot_json
+  return s.scope ?? s.execution_scope ?? null
+}
+export function runApplicable(run: Run) {
+  const s = run.experiment_snapshot_json
+  const list = s.applicable ?? s.applicable_checkpoints
+  return Array.isArray(list) ? [...list].sort() : null
+}
 export function cohort(run: Run) {
   const s = run.experiment_snapshot_json
-  if (!run.comparable || !run.metrics || !s.dataset_version) return null
+  if (!run.comparable || !run.metrics) return null
+  if (run.experiment !== 'E0-static' && !run.common_metrics) return null
+  const scope = runScope(run)
   return JSON.stringify([
     run.suite,
-    s.dataset_version,
-    s.scoring_version,
-    s.rule_version,
-    s.execution_scope,
-    Array.isArray(s.applicable_checkpoints)
-      ? [...s.applicable_checkpoints].sort()
-      : s.applicable_checkpoints,
+    s.scoring_version ?? null,
+    s.rule_version ?? null,
+    run.experiment === 'E0-static' ? 'static_only' : (scope ?? 'dynamic'),
   ])
+}
+export function canCompare(picks: Partial<Record<Experiment, Run>>, run: Run) {
+  if (!cohort(run)) return false
+  const reference = Object.values(picks)[0]
+  if (reference) {
+    if (reference.suite !== run.suite) return false
+    if (
+      (reference.experiment_snapshot_json.scoring_version ?? null) !==
+      (run.experiment_snapshot_json.scoring_version ?? null)
+    )
+      return false
+  }
+  const ref = picks.E0 ?? picks.E1 ?? picks.E1b
+  if (ref && run.experiment !== 'E0-static' && cohort(ref) !== cohort(run)) return false
+  return true
 }

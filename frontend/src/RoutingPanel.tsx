@@ -21,7 +21,9 @@ export function RoutingPanel({
   const [notice, setNotice] = useState('')
   const action = useAction()
   const saved = detail.data?.routing
-  useEffect(() => setDraft(undefined), [detail.data])
+  useEffect(() => {
+    setDraft(undefined)
+  }, [detail.data])
   if (detail.loading) return <Skeleton />
   if (!detail.data || detail.error)
     return (

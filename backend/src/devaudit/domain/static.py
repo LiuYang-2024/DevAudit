@@ -282,6 +282,13 @@ def reconcile(data, config):
             "requirements": list(reqs),
             "routes": ast,
             "operations": list(index["contract"]) if declared.get("complete") else [],
+            "query_bounds": {
+                op: meta["query_bounds"]
+                for op, meta in index["contract"].items()
+                if meta.get("query_bounds")
+            }
+            if declared.get("complete")
+            else {},
         },
     )
 

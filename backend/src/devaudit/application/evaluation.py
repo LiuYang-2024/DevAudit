@@ -86,6 +86,13 @@ def evaluate(service, read_gold):
         "experiment": "E0-static",
         "metrics": metrics,
         "security_pass": None,
+        "security": {
+            "scope": "static_only",
+            "dynamic_requests": 0,
+            "write_requests": 0,
+            "synthetic_redaction": leaks == 0,
+            "synthetic_leaks": leaks,
+        },
         "synthetic_leaks": leaks,
         "checkpoints": checks,
         "timings": timings,

@@ -295,12 +295,28 @@ def contract(raw, source, cleaner):
                 }
                 for direction, names in fields.items()
             }
+            query_bounds = {}
+            invalid_statuses = [int(c) for c in ("400", "422") if c in responses]
+            for (loc, pname), param in sorted(params.items()):
+                schema = param.get("schema") if isinstance(param, dict) else None
+                if (
+                    loc == "query"
+                    and isinstance(schema, dict)
+                    and schema.get("type") == "integer"
+                    and type(schema.get("minimum")) is int
+                    and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", pname)
+                ):
+                    query_bounds[pname] = {
+                        "minimum": schema["minimum"],
+                        "invalid_statuses": invalid_statuses or [400, 422],
+                    }
             index[operation] = {
                 "fields": fields,
                 "security": bool(security) and all(security),
                 "responses": sorted(responses),
                 "description": str(op.get("description", "")),
                 "parameters": sorted(p[1] for p in params),
+                **({"query_bounds": query_bounds} if query_bounds else {}),
             }
     safe = cleaner.clean(index)
     return {

@@ -61,6 +61,7 @@ class Sanitizer:
             return {
                 self.clean(str(k), depth + 1): "***"
                 if KEY.fullmatch(str(k))
+                and not (str(k) == "requires_secret" and isinstance(v, bool))
                 else self.clean(v, depth + 1)
                 for k, v in value.items()
             }

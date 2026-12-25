@@ -86,18 +86,30 @@ class EvidenceLinks:
     def __init__(self, cases, records):
         checkpoints = {c["id"]: c["source_ref"] for c in cases}
         self.by_checkpoint = defaultdict(list)
+        self.by_case = defaultdict(list)
         for a in records:
             self.by_checkpoint[checkpoints.get(a["test_case_id"])].append(a)
+            self.by_case[a["test_case_id"]].append(a)
 
     def linked(self, entry, payload):
+        pool = self.by_checkpoint[entry["checkpoint_id"]]
+        if not pool and payload.get("test_case_id"):
+            pool = self.by_case[payload["test_case_id"]]
         return [
             a
-            for a in self.by_checkpoint[entry["checkpoint_id"]]
+            for a in pool
             if a["runner"] == payload.get("runner", "httpx")
             and (not payload.get("attempt_id") or a["id"] == payload["attempt_id"])
             and (
                 not payload.get("test_case_id")
                 or a["test_case_id"] == payload["test_case_id"]
+            )
+            and (
+                not payload.get("param")
+                or ((a["assertion_details_json"] or {}).get("sample") or {}).get(
+                    "param"
+                )
+                == payload["param"]
             )
         ]
 

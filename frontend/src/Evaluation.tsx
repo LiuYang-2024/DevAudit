@@ -11,6 +11,7 @@ import {
   metrics,
   metricKeys,
   cohort,
+  canCompare,
   displayMetric,
 } from './evaluation.ts'
 import { batchLink, focusField, Notice, Skeleton, Title, useLoad, useAction } from './ui.tsx'
@@ -189,19 +190,17 @@ export function Evaluation() {
       },
     )
   }
-  const group = cohortOf(picks)
-  const reference = Object.values(picks)[0]
   function remove(m: Experiment) {
     const next = { ...picks }
     delete next[m]
     setPicks(next)
   }
   function select(r: Run) {
-    if (!cohort(r)) return
     if (picks[r.experiment]?.run_id === r.run_id) {
       remove(r.experiment)
       return
     }
+    if (!canCompare(picks, r)) return
     setPicks({ ...picks, [r.experiment]: r })
   }
   return (
@@ -362,12 +361,8 @@ export function Evaluation() {
                 <tbody>
                   {runs.items.map((r) => {
                     const selected = picks[r.experiment]?.run_id === r.run_id
-                    const mismatch =
-                      (!!reference &&
-                        (reference.suite !== r.suite ||
-                          reference.experiment_snapshot_json.dataset_version !==
-                            r.experiment_snapshot_json.dataset_version)) ||
-                      (!!group && r.experiment !== 'E0-static' && group !== cohort(r))
+                    const allowedPick = selected || canCompare(picks, r)
+                    const mismatch = !!cohort(r) && !allowedPick
                     return (
                       <tr key={r.run_id}>
                         <td>
@@ -386,19 +381,18 @@ export function Evaluation() {
                         <td>{security(r)}</td>
                         <td>
                           <button
-                            disabled={!cohort(r) || mismatch}
+                            disabled={!allowedPick}
                             aria-pressed={selected}
                             onClick={() => select(r)}
                           >
                             {selected ? '移除' : '加入对照'}
                           </button>
                           <p>
-                            {r.reason ||
-                              (mismatch
-                                ? '版本或检查点口径不一致'
-                                : !cohort(r)
-                                  ? '暂无可比数据'
-                                  : '可比')}
+                            {mismatch
+                              ? '版本或检查点口径不一致'
+                              : !cohort(r)
+                                ? r.reason || '暂无可比数据'
+                                : r.reason || '可比'}
                           </p>
                         </td>
                       </tr>
@@ -418,8 +412,4 @@ export function Evaluation() {
       {runs && <Matrix picks={picks} remove={remove} />}
     </div>
   )
-}
-function cohortOf(picks: Picks) {
-  const ref = picks.E0 ?? picks.E1 ?? picks.E1b
-  return ref && cohort(ref)
 }

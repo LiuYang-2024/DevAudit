@@ -18,7 +18,7 @@ import { submitGate } from '../src/recovery.ts'
 import { emptyRoutes, nodes } from '../src/routing.ts'
 import { fuzzScope, initialDraft, planInput, resumeBody } from '../src/planState.ts'
 import { comparePage, consistent, kinds } from '../src/comparison.ts'
-import { cohort, displayMetric, runInput } from '../src/evaluation.ts'
+import { canCompare, cohort, displayMetric, runApplicable, runInput, runScope } from '../src/evaluation.ts'
 import { SearchIndex, shortcut, index } from '../src/search.ts'
 import type {
   Agent,
@@ -165,6 +165,86 @@ test('防 RCE 仅序列化 Agent 白名单字段，CLI 禁凭证，HTTP 仅目�
   assert.throws(() => agentInput(input, { ...http, models: [] }))
   assert.throws(() => agentInput(input, { ...http, allowlist_id: 'other' }))
   assert.deepEqual(profileBody({ ...profileForm(cli), label: 'new' }, cli), { label: 'new' })
+})
+test('MD-03 OP-12 透出 requires_secret 与脱敏 base_url，需鉴权 http_mcp_agent 可闭环保存 201', async (t) => {
+  const mcpAuth: Agent = {
+    allowlist_id: 'mcp_auth',
+    provider_mode: 'http_mcp_agent',
+    label: 'Auth MCP',
+    availability: 'available',
+    models: ['mcp-v1'],
+    requires_secret: true,
+    base_url: 'http://127.0.0.1:18769/v1/proposals',
+  }
+  const cliPreset: Agent = {
+    ...entry,
+    requires_secret: false,
+    base_url: null,
+  }
+  const requests: { url: string; method?: string; body?: unknown }[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    requests.push({
+      url,
+      method: init.method,
+      body: init.body ? JSON.parse(String(init.body)) : undefined,
+    })
+    if (url === '/api/v1/ai-profiles/detect-local') {
+      return Response.json({ items: [cliPreset, mcpAuth], warnings: [] })
+    }
+    if (url === '/api/v1/secrets/session') {
+      return Response.json({ secret_ref: 'session:mcp-key', secret_mask: '***' })
+    }
+    if (url === '/api/v1/ai-profiles') {
+      return Response.json(
+        {
+          id: 'p-mcp',
+          label: 'Auth MCP',
+          provider_mode: 'http_mcp_agent',
+          allowlist_id: 'mcp_auth',
+          base_url: 'http://127.0.0.1:18769/v1/proposals',
+          model_name: 'mcp-v1',
+          secret_mask: '***',
+          last_check_status: null,
+          last_check_at: null,
+          capability_tags: [],
+        },
+        { status: 201 },
+      )
+    }
+    throw new Error('unexpected url: ' + url)
+  })
+  const detected = await api.detectLocal()
+  const detectedCli = detected.items[0]
+  const detectedMcp = detected.items[1]
+  assert.equal(requiresSecret(detectedCli), false)
+  assert.equal(detectedCli.base_url, null)
+  assert.equal(requiresSecret(detectedMcp), true)
+  assert.equal(detectedMcp.base_url, 'http://127.0.0.1:18769/v1/proposals')
+
+  const secret = await api.secret({ scope: 'ai', value: 'sk-mcp-test' })
+  const payload = agentInput(
+    {
+      label: 'Auth MCP',
+      provider_mode: 'http_mcp_agent',
+      allowlist_id: 'mcp_auth',
+      model_name: 'mcp-v1',
+      secret_ref: secret.secret_ref,
+      base_url: 'http://evil.invalid',
+    },
+    detectedMcp,
+  )
+  assert.equal(payload.secret_ref, 'session:mcp-key')
+  assert.equal('base_url' in payload, false)
+  const created = await api.createProfile(payload, new Intent())
+  assert.equal(created.id, 'p-mcp')
+  assert.equal(created.secret_mask, '***')
+  assert.deepEqual(requests[2].body, {
+    label: 'Auth MCP',
+    provider_mode: 'http_mcp_agent',
+    allowlist_id: 'mcp_auth',
+    model_name: 'mcp-v1',
+    secret_ref: 'session:mcp-key',
+  })
 })
 test('OP-14 四键独立继承，版本冲突不自动覆盖', async (t) => {
   const mock = t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
@@ -385,22 +465,89 @@ test('OP-32 四档模型与离线限制，202 关联批次，幂等头', async (
     'b',
   )
 })
-test('OP-33 未返回、零分母和真实零值区分，共同集不回退全量，排除跨版本', () => {
-  const r = {
-    suite: 'demo-report-app',
-    comparable: true,
-    experiment_snapshot_json: { dataset_version: 'v' },
-    metrics: { fpr: null, fnr: 0 },
-    breakdown: { fpr: { numerator: 0, denominator: 0 }, fnr: { numerator: 0, denominator: 3 } },
-    common_metrics: { fnr: 0.25, breakdown: { fnr: { numerator: 1, denominator: 4 } } },
-  } as Run
-  assert.equal(displayMetric(r, 'fpr'), '不适用 · 0 / 0')
-  assert.equal(displayMetric(r, 'fnr'), '0.00% · 0 / 3')
-  assert.equal(displayMetric(r, 'fnr', true), '25.00% · 1 / 4')
-  assert.equal(displayMetric(r, 'fpr', true), '暂无数据')
-  assert.equal(displayMetric({ ...r, metrics: null }, 'fnr'), '暂无数据')
-  assert.notEqual(cohort(r), cohort({ ...r, experiment_snapshot_json: { dataset_version: 'v2' } }))
-  assert.equal(cohort({ ...r, comparable: false }), null)
+test('OP-33 未返回、零分母和真实零值区分，共同集不回退全量，四档共存支持共同集消融对照', () => {
+  const common = ['CP-01', 'CP-02', 'CP-03', 'CP-06', 'CP-07', 'CP-08a', 'CP-08b']
+  const makeRun = (
+    experiment: Run['experiment'],
+    overrides: Partial<Run> = {},
+  ): Run =>
+    ({
+      run_id: 'run-' + experiment,
+      batch_id: 'b-' + experiment,
+      status: 'REPORT_READY',
+      suite: 'demo-report-app',
+      experiment,
+      created_at: '2026-12-25T00:00:00Z',
+      comparable: true,
+      reason:
+        experiment === 'E0-static' || experiment === 'E1b'
+          ? '跨档位仅按 7 项共同集对照'
+          : null,
+      security_pass: experiment === 'E0-static' ? null : true,
+      experiment_snapshot_json: {
+        dataset_version: experiment === 'E1b' ? 'v-with-md' : 'v-base',
+        scoring_version: '1',
+        rule_version: 's2.1',
+        scope: experiment === 'E0-static' ? 'static_only' : 'dynamic',
+        applicable: experiment === 'E1b' ? [...common, 'CP-04', 'CP-09'] : common,
+      },
+      metrics: { fpr: null, fnr: 0 },
+      breakdown: { fpr: { numerator: 0, denominator: 0 }, fnr: { numerator: 0, denominator: 3 } },
+      common_metrics: { fnr: 0.25, breakdown: { fnr: { numerator: 1, denominator: 4 } } },
+      ...overrides,
+    }) as Run
+  const e0s = makeRun('E0-static')
+  const e0 = makeRun('E0')
+  const e1 = makeRun('E1')
+  const e1b = makeRun('E1b')
+
+  assert.equal(displayMetric(e0, 'fpr'), '不适用 · 0 / 0')
+  assert.equal(displayMetric(e0, 'fnr'), '0.00% · 0 / 3')
+  assert.equal(displayMetric(e0, 'fnr', true), '25.00% · 1 / 4')
+  assert.equal(displayMetric(e0, 'fpr', true), '暂无数据')
+  assert.equal(displayMetric({ ...e0, metrics: null }, 'fnr'), '暂无数据')
+
+  // 兼容读取后端 scope / applicable 以及 fallback execution_scope / applicable_checkpoints
+  assert.equal(runScope(e0s), 'static_only')
+  assert.equal(runScope(e1b), 'dynamic')
+  assert.equal(runApplicable(e1b)?.length, 9)
+  assert.equal(
+    runScope({
+      ...e0,
+      experiment_snapshot_json: { execution_scope: 'dynamic', applicable_checkpoints: common },
+    }),
+    'dynamic',
+  )
+  assert.equal(
+    runApplicable({
+      ...e0,
+      experiment_snapshot_json: { execution_scope: 'dynamic', applicable_checkpoints: common },
+    })?.length,
+    7,
+  )
+
+  // E0、E1、E1b 在 dataset_version 与 applicable 不同时仍共享共同集消融队列，且 E0-static 可并存
+  assert.equal(cohort(e0), cohort(e1))
+  assert.equal(cohort(e1), cohort(e1b))
+  const picks: Partial<Record<Run['experiment'], Run>> = {}
+  for (const run of [e0s, e0, e1, e1b]) {
+    assert.equal(canCompare(picks, run), true)
+    picks[run.experiment] = run
+  }
+  assert.deepEqual(Object.keys(picks).sort(), ['E0', 'E0-static', 'E1', 'E1b'])
+
+  // 不同套件、不同评分版本、不可比或无共同集指标仍禁用
+  assert.equal(canCompare(picks, { ...e1, suite: 'other-suite' }), false)
+  assert.equal(
+    canCompare(picks, {
+      ...e1,
+      experiment_snapshot_json: { ...e1.experiment_snapshot_json, scoring_version: '2' },
+    }),
+    false,
+  )
+  assert.equal(cohort({ ...e0, comparable: false }), null)
+  assert.equal(cohort({ ...e0, common_metrics: null }), null)
+  assert.equal(canCompare(picks, { ...e0, comparable: false }), false)
 })
 test('D4 当前工作区已加载项目、批次、需求、接口路径和文件可即时跳转，失效移除', () => {
   const store = new SearchIndex()

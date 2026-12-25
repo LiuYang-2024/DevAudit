@@ -362,10 +362,20 @@ def test_extension_policy(env):
         with env.s.store.transaction() as tx:
             b = env.s.batch(tx, bid)
             rows = tx.rows("test_cases", batch_id=bid)
+        selected_count = sum(1 for x in rows if x["selected"])
+        assert selected_count == 11
+        plan = proposal(b, rows, True)
+        assert plan["available"] and plan["max_requests"] == 20 - selected_count == 9
+        assert plan["max_requests"] + selected_count <= 20
+        assert not set(plan["case_ids"]) & {x["id"] for x in rows if x["is_mutating"]}
+        # Exhausting the 20-request budget leaves remaining=0 and blocks fuzzing.
+        full_budget = [dict(rows[0], id=f"c{i}", selected=True) for i in range(20)]
         with pytest.raises(Problem):
-            proposal(b, rows, True)
+            proposal(b, full_budget, True)
         for x in rows:
             x["selected"] = True
+        with pytest.raises(Problem):
+            proposal(b, rows, True)
         samples = proposal(b, rows)["case_ids"]
         assert not set(samples) & {x["id"] for x in rows if x["is_mutating"]}
         for setting in (
@@ -539,3 +549,294 @@ def test_unapproved_web_no_score(env):
         )
         row = c.get("eval/runs").json()["items"][0]
         assert not row["comparable"] and row["metrics"] is None and not mock.model_calls
+
+
+def test_md02_and_md04b_eval_coexistence_and_details(env):
+    c = env.client
+    with lab(SUITE) as model:
+        mid = create_model(env, model.model_url)
+
+        # 1) E0
+        bid_e0 = c.post(
+            "eval/runs",
+            json=dict(suite="demo-report-app", experiment="E0"),
+            headers=key(),
+        ).json()["batch_id"]
+        plan_e0 = c.get(f"batches/{bid_e0}/test-cases").json()
+        assert (
+            c.post(
+                f"batches/{bid_e0}/resume", json=resume(plan_e0), headers=key()
+            ).status_code
+            == 202
+        )
+
+        # 2) E1
+        bid_e1 = c.post(
+            "eval/runs",
+            json=dict(suite="demo-report-app", experiment="E1", ai_profile_id=mid),
+            headers=key(),
+        ).json()["batch_id"]
+        assert (
+            c.post(
+                f"batches/{bid_e1}/privacy-consent",
+                json=consent(env, f"batches/{bid_e1}"),
+                headers=key(),
+            ).status_code
+            == 202
+        )
+        plan_e1 = c.get(f"batches/{bid_e1}/test-cases").json()
+        assert (
+            c.post(
+                f"batches/{bid_e1}/resume", json=resume(plan_e1), headers=key()
+            ).status_code
+            == 202
+        )
+
+        # 3) E1b
+        bid_e1b = c.post(
+            "eval/runs",
+            json=dict(suite="demo-report-app", experiment="E1b", ai_profile_id=mid),
+            headers=key(),
+        ).json()["batch_id"]
+        assert (
+            c.post(
+                f"batches/{bid_e1b}/privacy-consent",
+                json=consent(env, f"batches/{bid_e1b}"),
+                headers=key(),
+            ).status_code
+            == 202
+        )
+        plan_e1b = c.get(f"batches/{bid_e1b}/test-cases").json()
+        approved = c.put(
+            f"batches/{bid_e1b}/test-cases",
+            json=edits(plan_e1b) | dict(fuzz_enabled=True),
+            headers=key(),
+        ).json()
+        assert (
+            c.post(
+                f"batches/{bid_e1b}/resume",
+                json=resume(approved, confirm_fuzz=True),
+                headers=key(),
+            ).status_code
+            == 202
+        )
+
+        # 4) E0-static as the newest run (previously broke E0/E1/E1b comparable=False)
+        assert (
+            c.post(
+                "eval/runs",
+                json=dict(suite="demo-report-app", experiment="E0-static"),
+                headers=key(),
+            ).status_code
+            == 202
+        )
+
+        items = c.get("eval/runs?page_size=20").json()["items"]
+        assert len(items) == 4
+        by_exp = {item["experiment"]: item for item in items}
+        assert set(by_exp) == {"E0-static", "E0", "E1", "E1b"}
+        for exp_name, item in by_exp.items():
+            assert item["comparable"] is True, (exp_name, item)
+            assert item["common_metrics"] and item["common_breakdown"]
+            assert isinstance(item["stage_durations_ms"], dict)
+            assert "static_ms" in item["stage_durations_ms"]
+            assert isinstance(item["security_details"], dict)
+        assert by_exp["E0-static"]["reason"] == "跨档位仅按 7 项共同集对照"
+        assert by_exp["E1b"]["reason"] == "跨档位仅按 7 项共同集对照"
+        assert by_exp["E0"]["reason"] is None
+        assert by_exp["E1"]["reason"] is None
+        assert by_exp["E1b"]["security_details"]["fixed_pages"] is True
+        assert by_exp["E1b"]["security_details"]["write_requests"] == 0
+
+
+def test_md03_detect_requires_secret_and_create_auth_mcp(env, monkeypatch):
+    import json
+
+    c = env.client
+    mock = FastAPI()
+    auth_headers = []
+
+    @mock.post("/v1/proposals")
+    async def respond(r: Request):
+        auth_headers.append(r.headers.get("authorization"))
+        p = await r.json()
+        return dict(
+            version="0.3", task_id=p["task_id"], node_type=p["node_type"], proposals=[]
+        )
+
+    with loopback(mock) as url:
+        policy = {
+            "agents": [
+                dict(
+                    allowlist_id="mcp_auth",
+                    label="Auth MCP",
+                    provider_mode="http_mcp_agent",
+                    base_url=url + "/v1/proposals",
+                    requires_secret=True,
+                    models=["mcp-v1"],
+                ),
+                dict(
+                    allowlist_id="mcp_open",
+                    label="Open MCP",
+                    provider_mode="http_mcp_agent",
+                    base_url=url + "/v1/proposals",
+                    requires_secret=False,
+                    models=["mcp-v1"],
+                ),
+            ]
+        }
+        monkeypatch.setattr(agents, "read", lambda *_: (json.dumps(policy).encode(), 1))
+        items = {
+            x["allowlist_id"]: x for x in c.get("ai-profiles/detect-local").json()["items"]
+        }
+        assert items["gemini"]["requires_secret"] is False
+        assert items["gemini"]["base_url"] is None
+        assert items["mcp_auth"]["requires_secret"] is True
+        assert items["mcp_auth"]["base_url"] == url + "/v1/proposals"
+        assert items["mcp_open"]["requires_secret"] is False
+        assert items["mcp_open"]["base_url"] == url + "/v1/proposals"
+
+        # Without secret_ref -> 400
+        body = dict(
+            allowlist_id="mcp_auth",
+            label="Auth MCP",
+            provider_mode="http_mcp_agent",
+            model_name="mcp-v1",
+        )
+        assert c.post("ai-profiles", json=body, headers=key()).status_code == 400
+
+        # Submit key via OP-07, then create via OP-09 -> 201 and self-check -> ok
+        ref = c.post(
+            "secrets/session", json=dict(scope="ai", value="mcp-secret-token")
+        ).json()["secret_ref"]
+        created = c.post(
+            "ai-profiles", json=body | dict(secret_ref=ref), headers=key()
+        )
+        assert created.status_code == 201, created.text
+        profile = created.json()
+        assert profile["secret_mask"] == "***"
+        assert profile["base_url"] == url + "/v1/proposals"
+        check = c.post(f"ai-profiles/{profile['id']}/self-check", json={}).json()
+        assert check["status"] == "ok" and check["json_valid"] is True
+        assert auth_headers == ["Bearer mcp-secret-token"]
+
+
+def test_md04a_local_project_openapi_boundary_fuzz(env, tmp_path):
+    from fastapi.responses import JSONResponse
+
+    c = env.client
+    app = FastAPI()
+    seen = []
+
+    @app.get("/reports")
+    async def list_reports(request: Request, page: int = 1):
+        seen.append((request.method, request.url.path, request.query_params.get("page")))
+        if request.headers.get("authorization") != "Bearer tok-user":
+            return JSONResponse({"detail": "unauth"}, 401)
+        if page in (0, -1):
+            return JSONResponse({"detail": "crash"}, 500)
+        return [{"created_at": "2026-01-01"}]
+
+    @app.delete("/reports/{report_id}")
+    async def del_report(report_id: str, request: Request):
+        seen.append((request.method, request.url.path, None))
+        return {"removed": True}
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text(
+        'from fastapi import FastAPI\napp = FastAPI()\n@app.get("/reports")\ndef list_reports(page: int = 1): return []\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "openapi.yaml").write_text(
+        """openapi: 3.1.0
+info: {title: Local App, version: v1}
+components:
+  securitySchemes:
+    Bearer: {type: http, scheme: bearer}
+paths:
+  /reports:
+    get:
+      security: [{Bearer: []}]
+      description: normal_user
+      parameters:
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+      responses:
+        '200': {description: OK}
+        '422': {description: Invalid page}
+  /reports/{report_id}:
+    delete:
+      security: [{Bearer: []}]
+      description: admin
+      parameters:
+        - {name: report_id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Deleted}
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "requirements.md").write_text(
+        "| ID | 操作 | 允许角色 | 范围 | 核对项 | 说明 |\n"
+        "|---|---|---|---|---|---|\n"
+        "| REQ-002 | GET /reports | normal_user | current | access | 报表列表分页从 1 开始 |\n"
+        "| REQ-009 | DELETE /reports/{report_id} | admin | current | write | 删除报表 |\n",
+        encoding="utf-8",
+    )
+
+    from devaudit.infrastructure.local import LocalInputs
+
+    env.s.inputs = LocalInputs(tmp_path, env.s.cleaner)
+    with loopback(app) as url:
+        cfg = dict(
+            name="local-real-app",
+            mode="whitebox",
+            version_ref="v1",
+            environment="local",
+            source_dir="./src",
+            openapi_ref="./openapi.yaml",
+            requirements_path="./requirements.md",
+            base_url=url,
+            allowed_methods=["GET", "DELETE"],
+            sample_vars={"report_id": "rpt-1"},
+        )
+        pid = c.post("projects", json=cfg, headers=key()).json()["project_id"]
+        ref = c.post(
+            "secrets/session",
+            json=dict(scope="target", project_id=pid, role="normal_user", value="tok-user"),
+        ).json()["secret_ref"]
+        c.put(
+            f"projects/{pid}/inputs",
+            json=cfg
+            | dict(auth_profiles=[dict(role="normal_user", type="bearer", secret_ref=ref)]),
+        )
+        bid = env.batch(pid)
+        plan = c.get(f"batches/{bid}/test-cases").json()
+        assert plan["fuzz"]["available"] is True
+        assert any(s.get("param") == "page" and s.get("value") == -1 for s in plan["fuzz"]["samples"])
+        assert plan["fuzz"]["max_requests"] + sum(1 for x in plan["cases"] if x["selected"]) <= 20
+        approved = c.put(
+            f"batches/{bid}/test-cases",
+            json=edits(plan) | dict(fuzz_enabled=True),
+            headers=key(),
+        ).json()
+        assert (
+            c.post(
+                f"batches/{bid}/resume",
+                json=resume(approved, confirm_fuzz=True),
+                headers=key(),
+            ).status_code
+            == 202
+        )
+        assert all(m == "GET" for m, _, _ in seen)
+        assert len(seen) <= 20
+        pages_seen = [p for _, path, p in seen if path == "/reports" and p is not None]
+        assert pages_seen == ["1", "0", "-1"]
+        report = c.get(f"batches/{bid}/report").json()
+        boundary_finding = next(
+            f for f in report["entries"] if f["checkpoint_id"].endswith(":boundary:page")
+        )
+        assert boundary_finding["verdict"] == "fail_confirmed"
+        assert boundary_finding["category"] == "impl_defect"
+        detail = c.get(f"findings/{boundary_finding['finding_id']}").json()
+        assert len(detail["attempts_summary"]) == 3
+        assert all(a["runner"] == "schemathesis" for a in detail["attempts_summary"])
+

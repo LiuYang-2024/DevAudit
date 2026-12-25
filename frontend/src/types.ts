@@ -492,6 +492,10 @@ export interface Run {
   experiment_snapshot_json: JsonObject & {
     dataset_version?: string | null
     scoring_version?: string | null
+    rule_version?: string | null
+    scope?: string | null
+    execution_scope?: string | null
+    applicable?: string[]
     applicable_checkpoints?: string[]
     routing?: Routing
   }

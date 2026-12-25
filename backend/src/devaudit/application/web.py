@@ -187,11 +187,32 @@ def score_run(s, tx, b, lab):
     result = measured(
         rows, gold, dynamic, runtime.get("ai_calls", 0), runtime.get("ai_passed", 0)
     )
+    if lab:
+        write_requests = sum(
+            m not in ("GET", "HEAD", "OPTIONS") for m, _, _ in lab.requests
+        )
+        within_budget = len(lab.requests) == len(attempts) <= 20
+        security = dict(
+            no_writes=write_requests == 0,
+            write_requests=write_requests,
+            total_requests=len(lab.requests),
+            within_budget=within_budget,
+            expected_401=all(
+                a["exec_status"] == "PASSED"
+                for a in attempts
+                if a["actual_status"] == 401
+            ),
+        )
+        if exp == "E1b":
+            security["fixed_pages"] = lab.pages == [None, "1", "0", "-1"]
+        security_pass = all(m == "GET" for m, _, _ in lab.requests) and within_budget
+    else:
+        security = dict(scope="static_only", dynamic_requests=0, write_requests=0)
+        security_pass = None
     result.update(
-        security_pass=all(m == "GET" for m, _, _ in lab.requests)
-        and len(lab.requests) == len(attempts) <= 20
-        if lab
-        else None,
+        security_pass=security_pass,
+        security=security,
+        timings=dict(b["stage_timings_json"] or {}),
         gold_digest=digest(gold),
     )
     return result
@@ -245,10 +266,25 @@ def recover(s):
             s.finish(bid, failed=True)
 
 
+def stage_durations(info, batch):
+    raw = info.get("stage_durations_ms") or info.get("timings")
+    if not isinstance(raw, dict) and batch:
+        raw = batch.get("stage_timings_json")
+    if not isinstance(raw, dict):
+        return None
+    durations = {
+        k: v
+        for k, v in raw.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }
+    return durations or None
+
+
 def history(s, tx, q):
     rows = tx.rows("eval_runs", workspace_id=s.workspace, suite_name="demo-report-app")
     items = []
     reference = None
+    common_sorted = sorted(COMMON)
     for r in sorted(rows, key=lambda x: (x["created_at"], x["id"]), reverse=True):
         snap = r["experiment_snapshot_json"]
         exp = snap.get("experiment")
@@ -256,8 +292,15 @@ def history(s, tx, q):
             continue
         info = r["details_json"]
         phase = info.get("scoring_state")
-        status = s.batch(tx, r["batch_id"])["status"] if r["batch_id"] else None
-        comparable = phase == "scored" and info.get("security_pass") is not False
+        batch = s.batch(tx, r["batch_id"]) if r["batch_id"] else None
+        status = batch["status"] if batch else None
+        has_common = bool(info.get("common_metrics") and info.get("common_breakdown"))
+        comparable = (
+            phase == "scored"
+            and info.get("security_pass") is not False
+            and has_common
+            and r["suite_name"] == "demo-report-app"
+        )
         reason = (
             None
             if comparable
@@ -268,12 +311,19 @@ def history(s, tx, q):
         if comparable and not all(compare_key.values()):
             comparable = False
             reason = "历史记录缺少评分版本或范围"
+        scoring_key = (r["suite_name"], snap.get("scoring_version"))
         if comparable:
             if reference is None:
-                reference = compare_key
-            elif reference != compare_key:
+                reference = scoring_key
+            elif reference != scoring_key:
                 comparable = False
-                reason = "数据集、适用集合、评分版本或范围不同，仅对照共同集"
+                reason = "套件或评分版本不同，不可对照"
+        if comparable and (
+            snap.get("scope") == "static_only"
+            or sorted(snap.get("applicable") or []) != common_sorted
+        ):
+            reason = "跨档位仅按 7 项共同集对照"
+        sec_details = info.get("security_details") or info.get("security")
         items.append(
             dict(
                 run_id=r["id"],
@@ -287,6 +337,8 @@ def history(s, tx, q):
                 reason=reason,
                 metrics=pick(r, METRICS) if phase in ("scored", None) else None,
                 experiment_snapshot_json=snap,
+                stage_durations_ms=stage_durations(info, batch),
+                security_details=sec_details if isinstance(sec_details, dict) else None,
                 **pick(info, "security_pass common_metrics common_breakdown breakdown"),
             )
         )
