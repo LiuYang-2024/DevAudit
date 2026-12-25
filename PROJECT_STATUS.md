@@ -6,7 +6,7 @@
 - 优先级：**P0（最高优先级，用户 2026-12-24 正式授权主攻）**
 - 目标：打造可复用、可外发的本地软件项目审查与验收 Web 平台与 CLI 内核（全量选项 C 能力，按方案 1 里程碑 M1a[S1~S4] / M1b → M4 逐层点亮）
 - 本地代码仓：`C:\Users\Windows\Desktop\项目\测试平台\DevAudit`（已同步至 `https://github.com/LiuYang-2024/DevAudit.git` `origin/main`；已注册至 Orca 仓库管理 `dda92eae-d346-4c66-a022-8e5594f1883b`）
-- 当前阶段：**M3 增量专业设计阶段（Playwright 前端页面与路由动态探测 + 目标项目分层检查 + 多 Agent 交叉验证 · `AC-12` / `AC-22` / `AC-18(M3)` · Gemini Neon High，零 Codex 消耗）**（M1a 16/16、M1b 8/8 与 M2 5/5 均已获用户正式验收通过；按 ADR-070 产出 `docs/m3/` 增量设计并评审冻结后再编码，正式测试严格延至 M3 全量集成后统一启动）
+- 当前阶段：**M3 前后端并行开发阶段（Playwright 前端页面与路由动态探测 + 目标项目分层检查 + 多 Agent 交叉验证 · `AC-12` / `AC-22` / `AC-18(M3)` · Gemini Neon High，零 Codex 消耗）**（M1a 16/16、M1b 8/8 与 M2 5/5 均已获用户正式验收通过；`docs/m3/` 已按 `M3-D1`～`M3-D5` 冻结为 `v0.3-M3-frozen`，正式测试严格延至 M3 全量合流集成后统一启动）
 - 模型额度调度备注：用户 2026-12-25 指令后续开发与验收优先切用 **Antigravity (`gemini-4-neon`, `effort=high`)** 顶替，避免消耗 Codex 5 小时额度（不记录任何账号凭证/密钥）
 - 最近更新：2026-12-25
 
@@ -34,19 +34,21 @@
 - 完成 M2 前后端并行开发与零冲突合流集成（`feat-m2-be@879ebdf` + `feat-m2-fe@d25b7da` → `main@17ee803`）：合流后全量实测通过——前端 `tsc`/Vite `build`/0 外链/76 单测（含防 MD-01 `useEffect` 全局扫描）、后端 `ENG-01` `lint-imports` 98 文件/259 依赖 3 kept/0 broken、空库与存量 `002_m1b→003_m2` 无损迁移（18 表/21 索引、DB 封顶 CHECK 硬拦截）、`pytest` 167 项全过（含两项偶发夹具/随机 ID 复跑全绿）、全部 6 组 `devaudit eval`（`E0-static`/`E0`/`E1`/`E1b`/`E2`/`E3`）退出 0 且 `E3` `m2_metrics` 达 1.0/1.0/1.0/1.0（`write_requests=0`、`synthetic_leaks=0`），`item:115` 结项。
 - 完成 M2 首轮正式测试（`qa-m2-r1`，`main@882b61f`：4/5 通过，检出 1 项 P1 缺陷 `M2QA-01`）、定向修复合流（`fix-m2-qa-r1@fbd9555` → `main@d969c90`，前端 78/78 & 0 外链）以及 **M2 第二轮正式测试复测（`qa-m2-r2`，`main@d969c90` · Gemini Neon High）**：**5/5 全部通过、0 不通过、0 缺证**，`M2QA-01`（正常回退 + `409` 并发冲突双分支保留未保存草稿）已核验关闭，前端 78/78 & 0 外链、后端 `ENG-01` 3/3 + 167/167 pytest + 18 表/21 索引无损升级 + 6 组 `eval` 退出 0、Playwright 全栈 E2E 零报错，QA 正式建议 **GO 放行 M2**（详见 `docs/m2/M2正式测试验收报告.md`）。
 - **用户于 2026-12-25 在 `item:116` 正式确认验收通过 M2**，并指令直接启动 **M3 里程碑（Playwright 前端页面与路由动态探测 + 目标项目分层检查 + 多 Agent 交叉验证）**（`item:116` 结项）。
+- 完成 M3 双端 6 份增量专业设计（`design-m3@dd0ae17`）及架构师跨端预审与 `M3-D1`～`M3-D5` 裁决（纯静态 AST 目标分层 + `.importlinter` `forbidden` 契约、脱敏 PNG + `e2e_artifacts` + 受认证只读 `OP-35`、`cross_verify_config.enabled` + D2 预冻结盲审与四源封顶、`src/` 外隔离 `ui_e2e.py` + `golden-m3.json`、`004_m3` 19 表/23 索引无损升级），冻结为 `v0.3-M3-frozen` 并结项 `item:117`。
 
 ## 进行中
-- **M3 增量专业设计与契约评审（`item:117` · Gemini Neon High，零 Codex 消耗，100% 兼容 M1a+M1b+M2）**：
-  - 按 `ADR-070` 产出 `docs/m3/` 后端四份增量设计文档（概要/详细/API/数据库 `004_m3` 迁移草案）与前端两份增量设计文档（P2/P5/D1/D2/P8/P6 增量控件映射与低保真交互，沿用 Stitch Tokens 与零 CDN），严禁提前编码或测试。
+- **M3 前后端并行开发与基础自检（Gemini Neon High，零 Codex 消耗，100% 兼容 M1a+M1b+M2）**：
+  - 后端独立 worktree（`feat-m3-be`）：落地 `004_m3` 无损迁移（19 表/23 索引 + `findings` 四源封顶 CHECK）、纯静态 AST 分层引擎（`CP-05`）、Playwright 可选依赖 `[e2e]` 与隔离安全执行器 + `OP-35` 脱敏截图、LangGraph 薄壳 `cross_verify` 盲审与聚合、`purge` 删图联动及 `E4` 全量消融评估与 Token 性价比量化。
+  - 前端独立 worktree（`feat-m3-fe`）：落地 P2 M3 配置区（不丢草稿）、P3 `cross_verify` 徽章、D2 披露、P5 Playwright E2E 核准卡片与缺失降级指引、D1 分层/E2E 脱敏截图灯箱（`OP-35` + `revokeObjectURL`）/交叉复核区块、P8 `E0→E4` 与 M3 专项/性价比对照表。
 
 ## 待办
-- 架构师完成 M3 跨端一致性预审与裁决单并冻结 `v0.3-M3-frozen` 后，启动 M3 前后端并行开发与全量集成验证，收口后统一启动 M3 正式测试验收（`AC-12`、`AC-22`、`AC-18(M3)`、`E4` 与 M1a+M1b+M2 零回退）。
+- M3 前后端交付并零冲突合流集成、全量实跑验证（`ENG-01` + `003_m2→004_m3` 迁移 + 全量 `pytest` + 7 组 `eval` + 前端 0 外链/单测）后，统一启动独立只读 Gemini Neon High QA Worker 开展 M3 正式测试验收。
 
 ## 阻塞事项
 - 无。
 
 ## 待用户决策
-- 无（M3 增量专业设计正在 Gemini Neon High 独立工作区推进中）。
+- 无（M3 契约已冻结，正在 Gemini Neon High 独立工作区并行开发中）。
 
 ## 下一步
-- 收到 `docs/m3/` 全部 6 份增量设计初稿后完成跨端预审、裁决与冻结，立即推进 M3 双端并行开发。
+- 收齐 M3 后端与前端双端交付并完成秘密扫描、合流集成与全量自检，随后统一启动 M3 正式测试验收。

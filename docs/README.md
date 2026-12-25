@@ -7,7 +7,7 @@
 
 | 文件 | 用途 | 版本/状态 |
 | --- | --- | --- |
-| [../PROJECT_STATUS.md](../PROJECT_STATUS.md) | `PROJ-003` 项目级当前阶段、进行中任务与门禁状态 | 2026-12-25 · M2 已验收，进入 M3 增量设计 |
+| [../PROJECT_STATUS.md](../PROJECT_STATUS.md) | `PROJ-003` 项目级当前阶段、进行中任务与门禁状态 | 2026-12-25 · M3 设计已冻结，进入 M3 并行开发 |
 
 ## 二、需求与总体架构基线（v0.3 收口）
 
@@ -67,3 +67,16 @@
 | 前端设计（Gemini Neon High） | [./m2/前端页面控件与API映射.md](./m2/前端页面控件与API映射.md) | M2 增量控件/API/五态映射（P7/P2/D1/D2/P8/D4，纯本地 SVG 零 CDN） | 已冻结（`v0.3-M2-frozen`） |
 | 前端设计（Gemini Neon High） | [./m2/M2页面低保真交互布局说明.md](./m2/M2页面低保真交互布局说明.md) | M2 增量线框（沿用 Stitch Tokens） | 已冻结（`v0.3-M2-frozen`） |
 | 正式测试验收（Gemini Neon High） | [./m2/M2正式测试验收报告.md](./m2/M2正式测试验收报告.md) | 按选项 A 于 M2 全量合流集成后统一启动，覆盖 `AC-13`/`AC-14`、`E2`/`E3` 与 M1a+M1b 回归 | Round 2 5/5 全部通过，用户已正式验收通过（`item:116` 结项） |
+
+## 七、M3 增量设计冻结基线（`v0.3-M3-frozen` · 已冻结，并行开发中）
+
+| 责任角色 | 目标交付文件 | 规范要求 | 当前状态 |
+| --- | --- | --- | --- |
+| AI项目架构师 | [./m3/M3设计一致性预审与裁决单.md](./m3/M3设计一致性预审与裁决单.md) | 对照 `AC-12`/`AC-22`/`AC-18(M3)` 与 `E4` 预审及 `M3-D1`～`M3-D5` 裁决 | 已冻结（`v0.3-M3-frozen`） |
+| 后端设计（Gemini Neon High） | [./m3/后端概要设计.md](./m3/后端概要设计.md) | ADR-070 M3 增量概要（100% 兼容 M1a+M1b+M2，遵循 ADR-072 薄壳） | 已冻结（`v0.3-M3-frozen`） |
+| 后端设计（Gemini Neon High） | [./m3/后端详细设计.md](./m3/后端详细设计.md) | ADR-070 M3 增量详细设计（AST 分层/Playwright E2E/多 Agent 盲审/`E4`） | 已冻结（`v0.3-M3-frozen`） |
+| 后端设计（Gemini Neon High） | [./m3/API接口文档.md](./m3/API接口文档.md) | ADR-070 M3 增量契约（新增只读 `OP-35`，扩展 `OP-02～04/14～18/21～22/24～26/32～33`） | 已冻结（`v0.3-M3-frozen`） |
+| 后端设计（Gemini Neon High） | [./m3/数据库设计.md](./m3/数据库设计.md) | ADR-070 M3 `004_m3` 无损迁移（19 表 / 23 索引 + `findings` 四源封顶 CHECK） | 已冻结（`v0.3-M3-frozen`） |
+| 前端设计（Gemini Neon High） | [./m3/前端页面控件与API映射.md](./m3/前端页面控件与API映射.md) | M3 增量控件/API/五态映射（P2/P3/D2/P5/D1/P8，零 CDN & 零综合分） | 已冻结（`v0.3-M3-frozen`） |
+| 前端设计（Gemini Neon High） | [./m3/M3页面低保真交互布局说明.md](./m3/M3页面低保真交互布局说明.md) | M3 增量线框（沿用 Stitch Tokens） | 已冻结（`v0.3-M3-frozen`） |
+| 正式测试验收（Gemini Neon High） | `./m3/M3正式测试验收报告.md`（待全量集成后生成） | 按选项 A 延至 M3 前后端全部开发合流集成完成后统一启动 | 暂未启动（遵循选项 A 门禁） |
