@@ -3,13 +3,33 @@ from collections import defaultdict
 from time import monotonic
 
 from devaudit.domain.assertions import matches
+from devaudit.domain.evidence import primary_attempt, runtime_fields
 from devaudit.domain.safety import conflict
-from devaudit.domain.verdict import blocking
+from devaudit.domain.verdict import MATCH, blocking
 
 from .base import now, uid
 from .models import Models
 from .plans import auth_for, check_policy, missing_roles, plan_digest, render_path
 from .reports import advance, event
+
+
+def dynamic_evidence(b, case, attempt, scope, payload):
+    build = b["build_manifest_json"]["build_consistency"]
+    operation = f"{case['method']} {case['path']}"
+    role = case["role"]
+    payload = dict(
+        payload,
+        primary_attempt_id=attempt["id"] if attempt else None,
+        operation=operation,
+        role=role,
+        build_consistency=build,
+    )
+    if build != MATCH:
+        payload["code_location"] = None
+    return dict(
+        evidence_payload_json=payload,
+        **runtime_fields(build, scope, operation, role),
+    )
 
 
 def reconcile_dynamic(tx, b, cases, attempts):
@@ -46,11 +66,16 @@ def reconcile_dynamic(tx, b, cases, attempts):
                 if failed
                 else "needs_human_review",
                 evidence_source="dynamic_httpx",
-                evidence_scope="本批写操作原预期仅验证 HTTP 状态码",
+                **dynamic_evidence(
+                    b,
+                    case,
+                    result,
+                    "本批写操作原预期仅验证 HTTP 状态码",
+                    {"test_case_id": case["id"]},
+                ),
                 path_valid=True,
                 evidence_support="supported_by_fact",
                 evidence_verified=True,
-                evidence_payload_json={"test_case_id": case["id"]},
                 next_action="核对报文",
                 created_at=now(),
             )
@@ -60,16 +85,18 @@ def reconcile_dynamic(tx, b, cases, attempts):
             continue
         records = [last.get(case["id"], {}) for case in rows]
         checks = [a.get("assertion_details_json") or {} for a in records]
-        violation = any(
-            x.get("original_passed") is False
+        violations = [
+            a
+            for x, a in zip(checks, records)
+            if x.get("original_passed") is False
             and a["actual_status"] != 401
             and (
                 200 <= a["actual_status"] < 300
                 or a["actual_status"] == 403
                 and not any(row["param_state"] == "provided_unverified" for row in rows)
             )
-            for x, a in zip(checks, records)
-        )
+        ]
+        violation = bool(violations)
         passed = all(x.get("original_passed") for x in checks)
         if violation:
             verdict, title, category = (
@@ -96,6 +123,28 @@ def reconcile_dynamic(tx, b, cases, attempts):
         scope = "本批冻结版本、角色和样本；原预期仅验证 HTTP 状态码"
         if any(a.get("exec_status") == "PASSED_CUSTOM" for a in records):
             scope += "；自定义断言通过不替代原需求"
+        # A custom-only failure or an unexpected 401 must not displace the
+        # observation that actually satisfied the original violation predicate.
+        if violation:
+            candidates = violations
+        elif passed:
+            candidates = records
+        elif verdict == "needs_human_review":
+            candidates = [a for a in records if a["exec_status"] == "PASSED_CUSTOM"]
+        else:
+            candidates = [
+                a
+                for a, check in zip(records, checks)
+                if a and not check.get("original_passed")
+            ]
+        payload = f["evidence_payload_json"]
+        primary = primary_attempt(candidates, {})
+        if primary:
+            case = next(r for r in rows if r["id"] == primary["test_case_id"])
+        else:
+            case = min(
+                (r for r in rows if r["id"] not in last), key=lambda r: r["role"]
+            )
         tx.update(
             "findings",
             {"id": f["id"]},
@@ -104,7 +153,7 @@ def reconcile_dynamic(tx, b, cases, attempts):
             category=category,
             severity=severity,
             evidence_source="dynamic_httpx",
-            evidence_scope=scope,
+            **dynamic_evidence(b, case, primary, scope, payload),
             is_blocking=not passed
             and blocking(
                 b["input_snapshot_json"]["blocking_policy"],
@@ -352,11 +401,16 @@ def settle_attempts(tx, b, *, interrupt=True, cancel=True):
                 is_blocking=True,
                 verdict="needs_human_review",
                 evidence_source="dynamic_httpx",
-                evidence_scope="仅确认派发记录，未确认目标结果",
+                **dynamic_evidence(
+                    b,
+                    case,
+                    attempt,
+                    "仅确认派发记录，未确认目标结果",
+                    {"attempt_id": aid, "test_case_id": case["id"]},
+                ),
                 path_valid=True,
                 evidence_support="unverified_semantic",
                 evidence_verified=True,
-                evidence_payload_json={"attempt_id": aid, "test_case_id": case["id"]},
                 next_action="线下核对，禁止重发",
                 created_at=now(),
             )

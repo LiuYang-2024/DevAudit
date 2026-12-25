@@ -3,8 +3,9 @@ import json
 import pytest
 
 from devaudit.cli import SUITE, main
+from devaudit.domain.evidence import primary_attempt
 from devaudit.domain.safety import Sanitizer
-from devaudit.domain.score import score
+from devaudit.domain.score import located, score
 from devaudit.domain.static import reconcile, sample_state
 from devaudit.domain.verdict import (
     DIFF,
@@ -196,6 +197,62 @@ def test_no_rules_no_contract_failure(env):
     data["rules"] = {}
     predictions, _, _ = reconcile(data, env.config)
     assert not any(p["verdict"] == "fail_confirmed" for p in predictions)
+
+
+def test_primary_attempt_priority_and_stable_ties():
+    def attempt(status, role, *, write=False, original=None, number=1):
+        return dict(
+            id=f"{role}-{status}-{number}",
+            attempt_no=number,
+            role=role,
+            is_mutating=write,
+            exec_status=status,
+            assertion_details_json={"original_passed": original},
+        )
+
+    unknown = attempt("UNKNOWN_OUTCOME", "admin", write=True)
+    custom = attempt("PASSED_CUSTOM", "normal_user", original=False)
+    failed = attempt("ASSERTION_FAILED", "admin", original=True)
+    network = attempt("NETWORK_ERROR", "admin")
+    circuit = attempt("CIRCUIT_BROKEN", "normal_user")
+    passed = attempt("PASSED", "admin", original=True)
+    rows = [unknown, custom, failed, network, circuit, passed]
+    for ordered in (rows, rows[::-1]):
+        assert primary_attempt(ordered, {}) == unknown
+        assert primary_attempt(ordered, {"primary_attempt_id": passed["id"]}) == passed
+    assert primary_attempt(rows[1:], {"primary_attempt_id": "unrelated"}) == custom
+    assert primary_attempt(rows[2:], {}) == failed
+    assert primary_attempt(rows[3:], {"role": "normal_user"}) == circuit
+    assert primary_attempt(rows[3:], {}) == primary_attempt(rows[:2:-1], {}) == network
+    assert primary_attempt(rows[4:], {}) == circuit
+    later = attempt("NETWORK_ERROR", "admin", number=2)
+    assert primary_attempt([later, network], {}) == later
+
+
+def test_dynamic_location_requires_the_gold_operation_and_observed_role():
+    gold = json.loads((SUITE / "golden.json").read_text())
+    standard = next(g for g in gold if g["id"] == "CP-02")
+    payload = dict(
+        operation="GET /reports/export", role="normal_user", build_consistency=UNKNOWN
+    )
+    prediction = dict(
+        evidence_source="dynamic_httpx",
+        evidence_payload_json=payload,
+        location_ref="GET /reports/export [role=normal_user]",
+    )
+    assert located(prediction, standard)
+    for invalid in [
+        None,
+        "api/report.py:24-25",
+        "GET /reports/export",
+        "GET /reports/export [role=admin]",
+        "GET /reports [role=normal_user]",
+        "POST /reports/export [role=normal_user]",
+    ]:
+        assert not located(prediction | {"location_ref": invalid}, standard)
+    payload["build_consistency"] = MATCH
+    assert not located(prediction, standard)
+    assert located(prediction | {"location_ref": "api/report.py:24-25"}, standard)
 
 
 def test_cli_exit_codes(tmp_path, capsys, monkeypatch):

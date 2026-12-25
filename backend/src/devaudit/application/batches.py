@@ -9,7 +9,7 @@ from .base import now, pick, uid
 from .execution import Execution, settle_attempts
 from .plans import export_state, missing_roles, plan_digest, view_case
 from .projects import profile_view
-from .reports import advance, counts, event, finding_view
+from .reports import advance, attempts, counts, event, finding_views, report_view
 from .schema import ACTIVE, FINAL, READ
 
 EXPERIMENT = {
@@ -192,15 +192,15 @@ class Service(Execution):
                 rev = (query.report_revision if op == 29 else None) or b[
                     "report_revision"
                 ]
-                return tx.get(
+                report = tx.get(
                     "report_snapshots", batch_id=resource, report_revision=rev
                 )["report_json"]
+                return report_view(tx, report)
             if op == 18:
                 return self.view_batch(tx, b)
             if op == 21:
-                return query.slice(
-                    [finding_view(f) for f in tx.rows("findings", batch_id=resource)]
-                )
+                cases = tx.rows("test_cases", batch_id=resource)
+                return query.slice(finding_views(tx, b, cases, attempts(tx, resource)))
             raise ValueError
 
     def prepare(self, tx, pid, key):
