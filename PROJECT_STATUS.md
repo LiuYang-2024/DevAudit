@@ -6,7 +6,7 @@
 - 优先级：**P0（最高优先级，用户 2026-12-24 正式授权主攻）**
 - 目标：打造可复用、可外发的本地软件项目审查与验收 Web 平台与 CLI 内核（全量选项 C 能力，按方案 1 里程碑 M1a[S1~S4] / M1b → M4 逐层点亮）
 - 本地代码仓：`C:\Users\Windows\Desktop\项目\测试平台\DevAudit`（已同步至 `https://github.com/LiuYang-2024/DevAudit.git` `origin/main`；已注册至 Orca 仓库管理 `dda92eae-d346-4c66-a022-8e5594f1883b`）
-- 当前阶段：**M2 统一正式测试与验收阶段（`AC-13` / `AC-14` + `E2`/`E3` + M1a/M1b 全量回归 · Gemini Neon High 独立验收，零 Codex 消耗）**（M2 双端开发已零冲突合流至 `main` 且全量集成自检通过，按选项 A 统一启动独立只读 QA 验收）
+- 当前阶段：**M2 正式测试验收全部通过（5/5 GO，待用户在 `item:116` 终验确认）**（`AC-13`/`AC-14` + `E2`/`E3` + M1a/M1b 全量回归均已由独立只读 Gemini Neon High QA 验收通过，`M2QA-01` 已关闭）
 - 模型额度调度备注：用户 2026-12-25 指令后续开发与验收优先切用 **Antigravity (`gemini-4-neon`, `effort=high`)** 顶替，避免消耗 Codex 5 小时额度（不记录任何账号凭证/密钥）
 - 最近更新：2026-12-25
 
@@ -32,19 +32,21 @@
 - **用户于 2026-12-25 在 `item:113` 正式确认验收通过 M1b**，并指令直接启动 **M2 里程碑（代码语义检索 Code RAG 与轻量关系图谱 GraphRAG）**（`item:113` 结项）。
 - 完成 M2 双端 6 份增量专业设计（`design-m2@fd4068e`）及架构师跨端预审与 `M2-D1`～`M2-D5` 裁决（外部 `embedding` D2 单独派发、`003_m2` `findings` DB+应用双重封顶 CHECK、单表 `batch_graphs` 脱敏快照、独立 `golden-m2.json` + `src/service.py` 增量隔离、`OP-31` 未就绪 `200` 语义），冻结为 `v0.3-M2-frozen` 并结项 `item:114`。
 - 完成 M2 前后端并行开发与零冲突合流集成（`feat-m2-be@879ebdf` + `feat-m2-fe@d25b7da` → `main@17ee803`）：合流后全量实测通过——前端 `tsc`/Vite `build`/0 外链/76 单测（含防 MD-01 `useEffect` 全局扫描）、后端 `ENG-01` `lint-imports` 98 文件/259 依赖 3 kept/0 broken、空库与存量 `002_m1b→003_m2` 无损迁移（18 表/21 索引、DB 封顶 CHECK 硬拦截）、`pytest` 167 项全过（含两项偶发夹具/随机 ID 复跑全绿）、全部 6 组 `devaudit eval`（`E0-static`/`E0`/`E1`/`E1b`/`E2`/`E3`）退出 0 且 `E3` `m2_metrics` 达 1.0/1.0/1.0/1.0（`write_requests=0`、`synthetic_leaks=0`），`item:115` 结项。
+- 完成 M2 首轮正式测试（`qa-m2-r1`，`main@882b61f`：4/5 通过，检出 1 项 P1 缺陷 `M2QA-01`）、定向修复合流（`fix-m2-qa-r1@fbd9555` → `main@d969c90`，前端 78/78 & 0 外链）以及 **M2 第二轮正式测试复测（`qa-m2-r2`，`main@d969c90` · Gemini Neon High）**：**5/5 全部通过、0 不通过、0 缺证**，`M2QA-01`（正常回退 + `409` 并发冲突双分支保留未保存草稿）已核验关闭，前端 78/78 & 0 外链、后端 `ENG-01` 3/3 + 167/167 pytest + 18 表/21 索引无损升级 + 6 组 `eval` 退出 0、Playwright 全栈 E2E 零报错，QA 正式建议 **GO 放行 M2**（详见 `docs/m2/M2正式测试验收报告.md`）。
 
 ## 进行中
-- **M2 统一正式测试与验收（Gemini Neon High 独立只读 QA Worker，零 Codex 消耗）**：
-  - 针对固定合流版本独立执行真实浏览器（Playwright Chromium）+ API + 存量迁移 + 6 组 `eval` + `purge` 联动 + M1a/M1b 回归验收，交付 `docs/m2/M2正式测试验收报告.md`。
+- 待用户在 `item:116` 终验确认 M2 放行，并决定后续动作（推进 **M3 前端页面/路由动态探测（Playwright）**、先本地启动体验 M2 新能力，或暂停）。
 
 ## 待办
-- 收到 M2 正式测试验收报告后：若检出缺陷则定向修复并复测；若全部通过则呈报用户终验并决定是否推进 M3（Playwright 前端 UI/路由动态探测）。
+- 视用户 `item:116` 终验决策推进：
+  - 若确认通过并推进 M3：结项 `item:116`，按 ADR-070 与选项 A 使用 Gemini Neon High 启动 M3 增量专业设计；
+  - 若需本地体验：一键启动托管最新 M2 产物的本地服务供体验。
 
 ## 阻塞事项
 - 无。
 
 ## 待用户决策
-- 无（M2 统一正式测试验收正在独立只读 QA 工作区运行中）。
+- **`item:116`**：确认是否正式验收通过 M2（Code RAG + 轻量 GraphRAG），并选择下一步方向（直接推进 M3 / 先本地启动体验 M2 / 暂缓）。
 
 ## 下一步
-- 等待独立 QA Worker 交付 `docs/m2/M2正式测试验收报告.md` 后统一决策放行或定向修复。
+- 等待用户在 `item:116` 给出最终验收确认与下一步指令。
