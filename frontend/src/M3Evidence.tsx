@@ -6,6 +6,7 @@ import type {
   E2EScreenshot,
   Evidence,
   LinterEvidence,
+  LinterIgnoredImport,
 } from './types.ts'
 import { Icon } from './ui.tsx'
 
@@ -16,14 +17,33 @@ function subscribeAuth(handler: () => void) {
   }
 }
 
-const defectLabels: Record<string, string> = {
+export const defectLabels: Record<string, string> = {
   login_failed: '登录失败',
   api_request_failed: '接口请求失败',
+  blank_screen: '页面白屏',
   blank_page: '页面白屏',
+  route_error: '路由异常',
   console_error: '控制台错误',
   page_error: '页面运行时异常',
   missing_expected_text: '预期文本缺失',
   navigation_failed: '页面导航失败',
+}
+
+export function formatIgnoredImport(item: string | LinterIgnoredImport): string {
+  if (typeof item === 'string') return item
+  if (item && typeof item === 'object') {
+    const src = item.source_module?.trim()
+    const dst = item.target_module?.trim()
+    const file = (item.file ?? item.file_path)?.trim()
+    const loc = file ? file + (item.line != null ? ':' + item.line : '') : ''
+    const edge = src && dst ? `${src} → ${dst}` : (src ?? dst ?? '')
+    const contract = (item.contract_name ?? item.contract_id)?.trim()
+    const main = edge && loc ? `${edge} (${loc})` : edge || loc
+    if (main) return contract ? `${main} · ${contract}` : main
+    if (contract) return contract
+    return JSON.stringify(item)
+  }
+  return String(item ?? '')
 }
 
 const cvStatusMeta: Record<string, [string, string]> = {
@@ -48,32 +68,73 @@ export function LinterEvidenceSection({
   locationRef: string | null
   evidence: LinterEvidence
 }) {
-  const chain = le.import_chain?.length
-    ? le.import_chain
+  const rawChain = le.chain?.length ? le.chain : le.import_chain
+  const chain = rawChain?.length
+    ? rawChain
     : [le.source_module, le.target_module].filter((s): s is string => !!s)
+  const filePath = le.file ?? le.file_path
   const loc =
     le.location_ref ??
-    (le.file_path ? le.file_path + (le.line != null ? ':' + le.line : '') : locationRef) ??
+    (filePath ? filePath + (le.line != null ? ':' + le.line : '') : locationRef) ??
     '暂无定位'
-  const ignoredCount = le.ignored_imports_count ?? le.ignored_imports?.length ?? 0
+  const contractName = le.contract_name ?? le.contract_id ?? checkpointId
+  const contractType =
+    le.contract_type ??
+    (le.reason || checkpointId.startsWith('linter:security:') ? 'security' : 'linter')
+  const isSecurity = contractType === 'security' || checkpointId.startsWith('linter:security:')
+  const isSummary = contractType === 'summary' || checkpointId === 'linter:summary'
+  const isAudit = contractType === 'audit' || checkpointId === 'linter:ignore_imports'
+  const ignoredList = Array.isArray(le.ignored_imports) ? le.ignored_imports : []
+  const ignoredCount = le.ignored_imports_count ?? ignoredList.length
+  const sectionTitle = isSecurity
+    ? '目标项目分层配置安全告警'
+    : isSummary
+      ? '目标项目分层契约检查汇总'
+      : isAudit
+        ? '目标项目分层 ignore_imports 审计披露'
+        : '目标项目分层违规证据'
   return (
-    <details open className="paper stack" aria-label="目标项目分层违规证据">
+    <details open className="paper stack" aria-label={sectionTitle}>
       <summary className="row">
-        <strong>目标项目分层违规证据（deterministic_linter · {checkpointId}）</strong>
-        <span className="badge">{le.contract_type}</span>
+        <strong>
+          {sectionTitle}（deterministic_linter · {checkpointId}）
+        </strong>
+        <span className={'badge' + (isSecurity ? ' fail' : isSummary ? ' pass' : '')}>
+          {contractType}
+        </span>
       </summary>
       <div className="stack">
         <div className="row">
           <span>
-            契约：<strong>{le.contract_name}</strong>（{le.contract_type}）
+            契约：<strong>{contractName}</strong>（{contractType}）
           </span>
-          <span className={'badge ' + (ignoredCount > 0 ? 'missing' : '')}>
-            忽略规则数：{ignoredCount}
-          </span>
+          {le.contracts_count != null && (
+            <span className="badge">已检查契约数：{le.contracts_count}</span>
+          )}
+          {(!isSecurity || ignoredCount > 0) && (
+            <span className={'badge ' + (ignoredCount > 0 ? 'missing' : '')}>
+              忽略规则数：{ignoredCount}
+            </span>
+          )}
         </div>
         <div>
           位置：<code>{loc}</code>
         </div>
+        {le.reason && (
+          <div>
+            告警原因：<code>{le.reason}</code>
+          </div>
+        )}
+        {le.message && (
+          <div>
+            详情说明：<span>{le.message}</span>
+          </div>
+        )}
+        {isSummary && !chain.length && !le.message && (
+          <div>
+            检查结论：<span>所有内置分层契约均通过，未发现违规导入。</span>
+          </div>
+        )}
         {!!chain.length && (
           <div>
             导入链：<code>{chain.join(' ──▶ ')}</code>
@@ -84,13 +145,13 @@ export function LinterEvidenceSection({
             语句：<code>{le.statement}</code>
           </div>
         )}
-        {!!le.ignored_imports?.length && (
-          <details>
-            <summary>已披露的 ignore_imports（{le.ignored_imports.length}）</summary>
+        {!!ignoredList.length && (
+          <details open={isAudit}>
+            <summary>已披露的 ignore_imports（{ignoredList.length}）</summary>
             <ul>
-              {le.ignored_imports.map((item, i) => (
+              {ignoredList.map((item, i) => (
                 <li key={i}>
-                  <code>{item}</code>
+                  <code>{formatIgnoredImport(item)}</code>
                 </li>
               ))}
             </ul>
@@ -171,7 +232,11 @@ export function E2EScreenshotCard({
   shot: E2EScreenshot
   purged: boolean
 }) {
-  const stopped = useSyncExternalStore(subscribeAuth, () => authSignal.aborted)
+  const stopped = useSyncExternalStore(
+    subscribeAuth,
+    () => authSignal.aborted,
+    () => authSignal.aborted,
+  )
   const isPurged = purged || shot.purged
   const [status, setStatus] = useState<'loading' | 'ready' | 'missing' | 'error'>(
     isPurged ? 'missing' : 'loading',
@@ -446,7 +511,11 @@ export function CrossVerifySection({ summary: cv }: { summary: CrossVerifySummar
 }
 
 export function M3EvidenceBlocks({ batchId, finding: f }: { batchId: string; finding: Evidence }) {
-  const stopped = useSyncExternalStore(subscribeAuth, () => authSignal.aborted)
+  const stopped = useSyncExternalStore(
+    subscribeAuth,
+    () => authSignal.aborted,
+    () => authSignal.aborted,
+  )
   if (stopped) return null
   return (
     <>
