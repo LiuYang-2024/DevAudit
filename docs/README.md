@@ -7,7 +7,7 @@
 
 | 文件 | 用途 | 版本/状态 |
 | --- | --- | --- |
-| [../PROJECT_STATUS.md](../PROJECT_STATUS.md) | `PROJ-003` 项目级当前阶段、进行中任务与门禁状态 | 2026-12-25 · M1b 统一正式验收中（Gemini Neon High） |
+| [../PROJECT_STATUS.md](../PROJECT_STATUS.md) | `PROJ-003` 项目级当前阶段、进行中任务与门禁状态 | 2026-12-25 · M1b 正式验收 8/8 通过（待用户终验） |
 
 ## 二、需求与总体架构基线（v0.3 收口）
 
@@ -53,4 +53,4 @@
 | AI应用开发 | [./m1b/数据库设计.md](./m1b/数据库设计.md) | ADR-070 M1b `002_m1b` 无损迁移设计（新增 `ai_routing`） | 已冻结（`v0.3-M1b-frozen`） |
 | 前端开发 | [./m1b/前端页面控件与API映射.md](./m1b/前端页面控件与API映射.md) | M1b 增量控件/API/五态映射（含 P8 与 D4） | 已冻结（`v0.3-M1b-frozen`） |
 | 前端开发 | [./m1b/M1b页面低保真交互布局说明.md](./m1b/M1b页面低保真交互布局说明.md) | M1b 增量线框（沿用 Stitch Tokens） | 已冻结（`v0.3-M1b-frozen`） |
-| 测试验收（Gemini Neon High 独立验收 Worker） | `./m1b/M1b正式测试验收报告.md`（验收中） | M1b 全量合流后统一启动，独立覆盖 6 条 M1b AC + D4 + M1a 回归 | 正式测试验收中 |
+| 测试验收（Gemini Neon High 独立验收 Worker） | [./m1b/M1b正式测试验收报告.md](./m1b/M1b正式测试验收报告.md) | M1b 全量合流后统一启动，独立覆盖 6 条 M1b AC + D4 + M1a 回归 | 8/8 全部通过（建议放行，`item:113` 待用户终验） |

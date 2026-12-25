@@ -6,7 +6,7 @@
 - 优先级：**P0（最高优先级，用户 2026-12-24 正式授权主攻）**
 - 目标：打造可复用、可外发的本地软件项目审查与验收 Web 平台与 CLI 内核（全量选项 C 能力，按方案 1 里程碑 M1a[S1~S4] / M1b → M4 逐层点亮）
 - 本地代码仓：`C:\Users\Windows\Desktop\项目\测试平台\DevAudit`（已同步至 `https://github.com/LiuYang-2024/DevAudit.git` `origin/main`；已注册至 Orca 仓库管理 `dda92eae-d346-4c66-a022-8e5594f1883b`）
-- 当前阶段：**M1b 正式验收第二轮定向复测中（`item:113` · Gemini Neon High 独立工作区 `qa-m1b-r2`，零 Codex 消耗）**（`MD-01`~`MD-04` 全部修复合流并推送 `origin/main`：前端 67 单测/0 外链、后端 `ENG-01` 3/3 + 157 pytest + 4 组 eval 全过）
+- 当前阶段：**M1b 正式测试验收全部通过（8/8 GO，待用户最终确认验收 · `item:113`）**（`main@eb9dbea` 二轮复测全通过：前端 67/67 & 0 外链、后端 `ENG-01` 3/3 + 157 pytest + 4 组 eval 退出 0，`MD-01`~`MD-04` 闭环）
 - 模型额度调度备注：用户 2026-12-25 指令后续开发与验收优先切用 **Antigravity (`gemini-4-neon`, `effort=high`)** 顶替，避免消耗 Codex 5 小时额度（不记录任何账号凭证/密钥）
 - 最近更新：2026-12-25
 
@@ -28,19 +28,19 @@
 - 完成 M1b 双端并行开发与零冲突合流（`feat/m1b-backend@7a45101` + `feat/m1b-frontend@64c2b4c`）：合流后全量实测通过——`ENG-01` `lint-imports` 93 文件/239 依赖 3 kept/0 broken、存量 M1a 数据库无损升级 `002_m1b`（16 表/18 索引）、`pytest` 154 passed（136 M1a + 18 M1b）、前端 `tsc`/Vite `build`/0 外链/64 单测全通过、`devaudit eval` `E0-static`/`E0`/`E1`（7/7）与 `E1b`（9/9，Schemathesis 4.36.5 实跑 `CP-09` 零写）均退出 0，`item:110` 结项。
 
 - 完成 M1b 首轮 QA 全部 4 项缺陷修复并零冲突合流至 `main`（`a051f13`：修复 `MD-01` D4 白屏、`MD-02` P8 共同集消融对照、`MD-03` `OP-12` 鉴权标志/受管端点与脱敏误伤布尔值、`MD-04` 预算截断/OpenAPI 边界探针与 `OP-33` 耗时/安全明细；前端 67/67、后端 `ENG-01` 3/3 + 157 pytest + 4 组 eval 全过）。
+- 完成 **M1b 正式测试第二轮复测（`main@eb9dbea` · Gemini Neon High）**：**8/8 全部通过、0 不通过、0 缺证**，`MD-01`/`MD-02`/`MD-03`/`MD-04b` 均核验关闭，`MD-04a` 已修复预算截断与 `query_bounds` 探针（留 1 项非阻塞 P2 后续优化记录），QA 正式建议 **GO 放行 M1b**（详见 `docs/m1b/M1b正式测试验收报告.md`）。
 
 ## 进行中
-- **M1b 正式验收第二轮定向复测（`item:113` · Gemini Neon High 独立只读工作区 `qa-m1b-r2`）**：
-  - 复测 `MD-01`~`MD-04` 修复闭环（含真实 Playwright Chromium 端到端交互）并复跑全量回归门禁，更新 `docs/m1b/M1b正式测试验收报告.md`。
+- **待用户最终确认 M1b 交付验收与下步方向（`item:113` `Needs you`）**。
 
 ## 待办
-- 收到 M1b 第二轮正式验收报告，全部 8/8 通过后呈报用户终验，再由用户决定是否继续推进 M2（Code RAG / GraphRAG）。
+- 获用户确认 M1b 验收后，按用户选择推进下一阶段（直接用 Gemini Neon High 启动 **M2 Code RAG + 轻量 GraphRAG** / 本地重启体验 M1b 新功能 / 整理阶段成果汇报）。
 
 ## 阻塞事项
 - 无。
 
 ## 待用户决策
-- 无（M1b 双端正在独立 worktree 并行开发中）。
+- `item:113`：是否正式验收通过 DevAudit M1b（6 条 AC + D4），以及下一步推进方向？
 
 ## 下一步
-- 等待 `AI应用开发` 与 `前端开发` 完成 M1b 开发分支并附自检证据，核验合流后转正式测试验收。
+- 等待用户在 `item:113` 确认 M1b 终验结论与下一步选择。
