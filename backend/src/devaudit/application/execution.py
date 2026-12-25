@@ -86,6 +86,59 @@ def reconcile_dynamic(tx, b, cases, attempts):
             next_action="核对分页输入校验",
             created_at=now(),
         )
+    elif boundary:
+        param_groups = defaultdict(list)
+        for a in boundary:
+            sample = (a["assertion_details_json"] or {}).get("sample") or {}
+            if sample.get("param") is not None and sample.get("value") is not None:
+                param_groups[(a["test_case_id"], sample["param"])].append(a)
+        for (cid, pname), group in param_groups.items():
+            failures = [
+                a
+                for a in group
+                if (a["actual_status"] or 0) >= 500
+                and a["assertion_details_json"]["sample"]["value"]
+                < a["assertion_details_json"]["sample"]["minimum"]
+            ]
+            if not failures:
+                continue
+            primary = failures[0]
+            case = next(x for x in cases if x["id"] == cid)
+            req_id = (
+                case["source_ref"].split(":")[0]
+                if case["source_ref"].startswith("REQ-")
+                else None
+            )
+            tx.insert(
+                "findings",
+                id=uid(),
+                batch_id=b["id"],
+                checkpoint_id=f"{case['source_ref']}:boundary:{pname}",
+                req_id=req_id,
+                title="分页输入校验" if pname == "page" else f"查询参数 {pname} 边界校验",
+                category="impl_defect",
+                severity="High",
+                is_blocking=True,
+                verdict="fail_confirmed",
+                evidence_source="dynamic_httpx",
+                **dynamic_evidence(
+                    b,
+                    case,
+                    primary,
+                    "已批准只读边界契约",
+                    dict(
+                        check="pagination" if pname == "page" else "boundary",
+                        runner="schemathesis",
+                        test_case_id=case["id"],
+                        param=pname,
+                    ),
+                ),
+                path_valid=True,
+                evidence_support="supported_by_fact",
+                evidence_verified=True,
+                next_action="核对查询参数边界校验",
+                created_at=now(),
+            )
     groups = defaultdict(list)
     for case in cases:
         groups[case["source_ref"]].append(case)
@@ -399,7 +452,12 @@ class Execution(Models):
                     case = case | dict(
                         original_expected_json={"expected_statuses": sample["expected"]}
                     )
-                    if sample["page"] is not None:
+                    if (
+                        sample.get("param") is not None
+                        and sample.get("value") is not None
+                    ):
+                        path += "?" + sample["param"] + "=" + str(sample["value"])
+                    elif sample.get("page") is not None:
                         path += "?page=" + str(sample["page"])
                 response = await self.transport.target(
                     b["input_snapshot_json"]["target_base_url"], case, path, auth, key

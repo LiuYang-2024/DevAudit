@@ -75,6 +75,8 @@ def catalog(validate_url):
             label="Gemini",
             models=[],
             availability="missing",
+            requires_secret=False,
+            base_url=None,
         )
     }
     # A discovered installation alone never establishes the required isolation policy.
@@ -123,6 +125,8 @@ def catalog(validate_url):
             base = {"allowlist_id", "provider_mode", "label", "models"}
             row = {k: x[k] for k in base}
             row["availability"] = "blocked"
+            row["requires_secret"] = False
+            row["base_url"] = None
             rows[name] = row
             identity = [stamp, hashlib.sha256(raw).hexdigest(), x]
             if mode == CLI:
@@ -153,6 +157,8 @@ def catalog(validate_url):
                         or (p.scheme == "https" and x["requires_secret"])
                     )
                 )
+                row["requires_secret"] = x["requires_secret"]
+                row["base_url"] = f"{p.scheme}://{p.netloc}{p.path}"
             row.update(fingerprint=digest(identity), policy=x, availability="available")
         except Exception:
             warnings.append("已隔离不可核验的目录项")

@@ -46,10 +46,13 @@ async def exchange(method, url, headers, timeout, *, local=True, content=None):
     query = None
     if (
         local
-        and method == "GET"
-        and re.fullmatch(r"http://127\.0\.0\.1:\d+/reports\?page=(1|0|-1)", url)
+        and method in ("GET", "HEAD", "OPTIONS")
+        and re.fullmatch(
+            r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/[A-Za-z0-9_./-]*\?[A-Za-z_][A-Za-z0-9_-]*=-?\d{1,12}",
+            url,
+        )
     ):
-        url, query = url.split("?")
+        url, query = url.split("?", 1)
     parsed, port = model_endpoint(url, local)
     async with asyncio.timeout(timeout):
         addresses = await asyncio.get_running_loop().getaddrinfo(

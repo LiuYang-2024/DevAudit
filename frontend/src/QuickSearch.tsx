@@ -51,10 +51,9 @@ function Results({ navigate }: { navigate: (href: string) => void }) {
     const frame = requestAnimationFrame(() => field.current?.focus())
     return () => cancelAnimationFrame(frame)
   }, [])
-  useEffect(
-    () => document.getElementById('option-' + active)?.scrollIntoView({ block: 'nearest' }),
-    [active, q],
-  )
+  useEffect(() => {
+    document.getElementById('option-' + active)?.scrollIntoView({ block: 'nearest' })
+  }, [active, q])
   return (
     <div className="quick stack">
       <input

@@ -14,19 +14,24 @@ def examples(b, cases):
     c = b["input_snapshot_json"]
     selected = [x for x in cases if x["selected"]]
     if c["environment"] != "local" or not re.fullmatch(
-        r"https?://127\.0\.0\.1(?::[0-9]+)?", c["target_base_url"] or ""
+        r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?",
+        c["target_base_url"] or "",
     ):
         return []
-    operations = (b["scan_index_json"] or {}).get("operations", [])
-    result = []
+    scan = b["scan_index_json"] or {}
+    operations = scan.get("operations", [])
+    query_bounds = scan.get("query_bounds") or {}
+    boundary = []
+    fallback = []
     for row in selected:
+        op = row["method"] + " " + row["path"]
         if (
             row["is_mutating"]
             or ":write:" in row["source_ref"]
             or row["method"] not in ("GET", "HEAD", "OPTIONS")
             or row["method"] not in c["allowed_methods"]
             or row["param_state"] == "missing"
-            or row["method"] + " " + row["path"] not in operations
+            or op not in operations
             or row["custom_expected_json"]
             or row["request_template_json"]
         ):
@@ -42,25 +47,44 @@ def examples(b, cases):
                 and row["method"] == "GET"
             ):
                 for page in (1, 0, -1):
-                    result.append(
+                    boundary.append(
                         dict(
                             **sample, page=page, expected=[200] if page == 1 else [422]
                         )
                     )
         else:
-            result.append(
-                dict(
-                    **sample,
-                    page=None,
-                    expected=row["original_expected_json"]["expected_statuses"],
+            expected_orig = row["original_expected_json"]["expected_statuses"]
+            bounds = query_bounds.get(op)
+            if bounds and any(200 <= code < 300 for code in expected_orig):
+                for pname, spec in sorted(bounds.items()):
+                    minimum = spec["minimum"]
+                    invalid = spec.get("invalid_statuses") or [400, 422]
+                    for val in (minimum, minimum - 1, minimum - 2):
+                        boundary.append(
+                            dict(
+                                **sample,
+                                param=pname,
+                                value=val,
+                                minimum=minimum,
+                                page=val if pname == "page" else None,
+                                expected=expected_orig if val >= minimum else invalid,
+                            )
+                        )
+            else:
+                fallback.append(
+                    dict(
+                        **sample,
+                        page=None,
+                        expected=expected_orig,
+                    )
                 )
-            )
-    return result
+    return boundary + fallback
 
 
 def proposal(b, cases, enabled=False):
-    samples = examples(b, cases)
     selected = [x for x in cases if x["selected"]]
+    remaining = max(0, LIMIT - len(selected))
+    samples = examples(b, cases)[:remaining]
     available = (
         bool(samples)
         and len(samples) + len(selected) <= LIMIT
