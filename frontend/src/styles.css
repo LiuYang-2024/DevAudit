@@ -560,3 +560,70 @@ td:last-child .row {
     padding-inline: 12px;
   }
 }
+
+.quick-trigger {
+  margin-left: auto;
+  color: #475569;
+  padding-inline: 12px;
+}
+.quick-trigger kbd {
+  margin-left: 12px;
+  font:
+    500 12px 'Source Code Pro',
+    monospace;
+}
+dialog:has(.quick) {
+  margin: 0 0 0 auto;
+  width: min(100vw, 520px);
+  height: 100dvh;
+  max-height: 100dvh;
+  border-radius: 0;
+}
+.quick {
+  max-height: calc(100dvh - 108px);
+}
+.quick .record[aria-selected='true'] {
+  border-left-color: #0f172a;
+  background: #fafafa;
+}
+.compare-tabs {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+}
+.compare-tabs button {
+  min-height: 54px;
+  white-space: normal;
+}
+.compare-tabs button[aria-pressed='true'],
+.evaluation button[aria-pressed='true'] {
+  border-color: currentColor;
+  font-weight: 600;
+}
+.evaluation details summary {
+  cursor: pointer;
+  font-weight: 500;
+}
+.evaluation pre {
+  overflow: auto;
+  max-height: 280px;
+  padding: 12px;
+  background: #fafafa;
+  font:
+    500 12px/1.6 'Source Code Pro',
+    monospace;
+}
+.evaluation .tablewrap {
+  max-width: 100%;
+}
+.evaluation td {
+  min-width: 155px;
+}
+@media (max-width: 760px) {
+  .quick-trigger kbd {
+    display: none;
+  }
+  .top {
+    gap: 8px;
+  }
+}

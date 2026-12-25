@@ -1,7 +1,30 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, ApiError, collect, Intent } from './api.ts'
-import { localModel, loopback, passed, profileBody, profileForm, validRoot } from './domain.ts'
-import type { Profile, ProfileInput, Preset, SelfCheck, ProjectRow, Secret } from './types.ts'
+import { RoutingPanel } from './RoutingPanel.tsx'
+import {
+  agentInput,
+  agentMode,
+  approved,
+  available,
+  requiresSecret,
+  compatible,
+  loopback,
+  passed,
+  profileBody,
+  profileForm,
+  validRoot,
+} from './domain.ts'
+import type {
+  Agent,
+  Catalog,
+  Provider,
+  Profile,
+  ProfileInput,
+  Preset,
+  SelfCheck,
+  ProjectRow,
+  Secret,
+} from './types.ts'
 import { Icon, Notice, Skeleton, Title, focusField, useAction, useLoad } from './ui.tsx'
 import { SecretDialog } from './Secrets.tsx'
 
@@ -31,7 +54,10 @@ function Results({
         ? 'pass'
         : ''
   const sections = [
-    ['连通与延迟', check && Number.isFinite(check.latency_ms) ? check.latency_ms + ' ms' : '未取得'],
+    [
+      '连通与延迟',
+      check && Number.isFinite(check.latency_ms) ? check.latency_ms + ' ms' : '未取得',
+    ],
     [
       'JSON 结构',
       check?.json_valid === false || check?.error_code === 'INVALID_MODEL_JSON'
@@ -92,37 +118,47 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
   const [notice, setNotice] = useState('')
   const intent = useRef(new Intent())
   const action = useAction()
+  const detection = useAction()
+  const [catalog, setCatalog] = useState<Catalog>()
+  const agent = agentMode(form.provider_mode)
+  const entry = catalog?.items.find(
+    (a) => a.provider_mode === form.provider_mode && a.allowlist_id === form.allowlist_id,
+  )
   const list = profiles.data ?? []
   const current = list.find((m) => m.id === id)
   const enabled = form.provider_mode === 'byom_api'
   const context = projects.data?.find((p) => p.project_id === project)
-  const restricted = offline || !!context?.strict_offline || strict
+  const restricted =
+    offline || !!context?.strict_offline || strict || !!(project && (!context || projects.error))
   const local = loopback(form.base_url)
   const receiverChanged =
     !!current &&
-    (current.base_url !== form.base_url ||
-      current.preset_type !== form.preset_type ||
+    ((enabled &&
+      (current.base_url !== form.base_url || current.preset_type !== form.preset_type)) ||
+      (agent && current.allowlist_id !== form.allowlist_id) ||
       current.provider_mode !== form.provider_mode)
   const oldMask = !receiverChanged ? current?.secret_mask : null
   const mask = keyInfo?.secret_mask ?? oldMask
-  const badLocal = enabled && restricted && !localModel(form)
-  const pending = profiles.loading || !!action.busy
+  const badLocal = !compatible(form, restricted)
+  const pending = profiles.loading || !!action.busy || !!detection.busy || projects.loading
   const body = profileBody(form, current)
   const dirty = !id || !current || !!Object.keys(body).length
-  const needsKey = enabled && !local && !mask
+  const needsKey = ((enabled && !local) || requiresSecret(entry)) && !mask
   const invalid = !form.label.trim()
     ? ['model-label', '请填写配置名称。']
-    : enabled && !validRoot(form.base_url)
-      ? ['model-url', '请输入有效的模型服务根地址，不能带查询、片段或密件。']
-      : enabled && !form.model_name?.trim()
-        ? ['model-name', '请填写模型名。']
-        : enabled &&
-            form.timeout_sec !== undefined &&
-            (!Number.isSafeInteger(form.timeout_sec) || form.timeout_sec <= 0)
-          ? ['model-time', '超时须为正整数。']
-          : needsKey
-            ? ['model-key', '请先为这个接收方提交新的 Key。']
-            : undefined
+    : agent && !approved(form, entry)
+      ? ['agent-entry', '请先检测本机 Agent，选择可用目录项与核准模型。']
+      : enabled && !validRoot(form.base_url)
+        ? ['model-url', '请输入有效的模型服务根地址，不能带查询、片段或密件。']
+        : enabled && !form.model_name?.trim()
+          ? ['model-name', '请填写模型名。']
+          : (enabled || agent) &&
+              form.timeout_sec !== undefined &&
+              (!Number.isSafeInteger(form.timeout_sec) || form.timeout_sec <= 0)
+            ? ['model-time', '超时须为正整数。']
+            : needsKey
+              ? ['model-key', '请先为这个接收方提交新的 Key。']
+              : undefined
   function select(item?: Profile) {
     setId(item?.id)
     setForm(profileForm(item))
@@ -151,7 +187,33 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
       ...(reset ? { declared_strict_local: false, secret_ref: undefined } : {}),
     })
   }
+  function switchMode(mode: Provider, item?: Agent) {
+    if (!item && mode === form.provider_mode) return
+    setKeyInfo(undefined)
+    setDialog(undefined)
+    action.setError('')
+    setNotice('')
+    setForm({
+      label: form.label || item?.label || '',
+      is_default: form.is_default,
+      provider_mode: mode,
+      ...(mode === 'byom_api' ? { preset_type: 'openai_compatible' } : {}),
+      ...(item ? { allowlist_id: item.allowlist_id, model_name: item.models[0] } : {}),
+    })
+  }
+  function detect() {
+    if (agent && keyInfo) {
+      setKeyInfo(undefined)
+      setForm({ ...form, secret_ref: undefined })
+    }
+    setCatalog(undefined)
+    detection.run('detect', async (live) => {
+      const next = await api.detectLocal()
+      if (live()) setCatalog(next)
+    })
+  }
   function save() {
+    if (badLocal || pending) return
     if (invalid) {
       action.setError(invalid[1])
       focusField(invalid[0])
@@ -160,7 +222,7 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
     action.run(
       'save',
       async (live) => {
-        const input = { ...form }
+        const input = agent ? agentInput(form, entry) : { ...form }
         if (enabled && !mask && local) input.secret_ref = null
         const item = current
           ? await api.updateProfile(current.id, profileBody(input, current))
@@ -170,28 +232,42 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
         select(item)
         setCheck(previous)
         setHistorical(!!previous || !!current?.last_check_at)
-        setNotice('模型配置已保存。')
+        setNotice(
+          item.provider_mode === 'disabled' ? '纯规则配置已保存。' : '模型配置已保存，请重新自检。',
+        )
         profiles.refresh()
       },
       (e) => {
-        if (e instanceof ApiError && e.problem.code === 'SECRET_REAUTH_REQUIRED' && id)
+        if (!(e instanceof ApiError) || e.status >= 500 || e.status === 409) profiles.refresh()
+        if (e instanceof ApiError && e.status === 400)
+          focusField(agent ? 'agent-entry' : 'model-label')
+        if (
+          e instanceof ApiError &&
+          e.problem.code === 'SECRET_REAUTH_REQUIRED' &&
+          id &&
+          (!agent || requiresSecret(entry))
+        )
           setDialog('recover')
       },
     )
   }
   function remove() {
     if (!id || !confirm('确认删除此配置和对应的会话凭证？')) return
-    action.run('delete', async (live) => {
-      await api.deleteProfile(id)
-      if (live()) {
-        select()
-        setNotice('已删除模型配置。')
-        profiles.refresh()
-      }
-    })
+    action.run(
+      'delete',
+      async (live) => {
+        await api.deleteProfile(id)
+        if (live()) {
+          select()
+          setNotice('已删除模型配置。')
+          profiles.refresh()
+        }
+      },
+      () => profiles.refresh(),
+    )
   }
   function test() {
-    if (!id) return
+    if (!id || badLocal || pending || dirty || invalid) return
     setCheck(undefined)
     setFailed(false)
     setNotice('')
@@ -210,10 +286,12 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
       },
       (e) => {
         setFailed(true)
+        profiles.refresh()
         if (
           e instanceof ApiError &&
           e.problem.code === 'SECRET_REAUTH_REQUIRED' &&
-          e.problem.scope !== 'target'
+          e.problem.scope !== 'target' &&
+          (!agent || requiresSecret(entry))
         )
           setDialog('recover')
       },
@@ -239,6 +317,88 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
           </button>
         </div>
       </Title>
+      <section className="panel stack">
+        <div className="between">
+          <h2>受管 Agent 目录</h2>
+          <button id="detect-local" disabled={pending} onClick={detect}>
+            {detection.busy ? '检测中…' : detection.error ? '重试检测' : '检测本机 Agent'}
+          </button>
+        </div>
+        <p>
+          防止远程命令执行。Web
+          仅能选择预设或本机白名单，不能输入命令、参数或自定义地址。检测只读，不启动程序或联网。维护位置{' '}
+          <code>~/.devaudit/cli_allowlist.yaml</code>
+        </p>
+        <Notice>{detection.error}</Notice>
+        {detection.busy && <Skeleton />}
+        {catalog && (
+          <>
+            {catalog.warnings.map((w, i) => (
+              <Notice key={i} tone="missing">
+                {w}
+              </Notice>
+            ))}
+            {!catalog.items.some(available) && (
+              <p>没有可用项。请在本机维护白名单及核准模型后重新检测。</p>
+            )}
+            {!!catalog.items.length && (
+              <div className="tablewrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>来源</th>
+                      <th>名称</th>
+                      <th>可用性</th>
+                      <th>核准模型</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {catalog.items.map((a) => (
+                      <tr key={a.provider_mode + a.allowlist_id}>
+                        <td>
+                          {a.source ?? (a.allowlist_id === 'gemini' ? '本机预设' : '本机白名单')} ·{' '}
+                          {a.provider_mode}
+                        </td>
+                        <td>
+                          {a.label} · {a.allowlist_id}
+                        </td>
+                        <td>{a.availability}</td>
+                        <td>{a.models.join('、') || '未核准'}</td>
+                        <td>
+                          <button
+                            disabled={pending || !available(a) || restricted}
+                            onClick={() => {
+                              select()
+                              setForm({
+                                label: a.label,
+                                provider_mode: a.provider_mode,
+                                allowlist_id: a.allowlist_id,
+                                model_name: a.models[0],
+                              })
+                              focusField('model-label')
+                            }}
+                          >
+                            选择
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+        {restricted && (
+          <Notice tone="missing">
+            严格离线已阻止 CLI/MCP。
+            <button disabled={pending} onClick={() => switchMode('disabled')}>
+              切换纯规则
+            </button>
+          </Notice>
+        )}
+      </section>
       <Notice>{profiles.error}</Notice>
       <div className="models grid gap-6">
         <section className="panel stack self-start">
@@ -263,7 +423,9 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
                   {item.provider_mode === 'disabled' ? '纯规则' : (item.secret_mask ?? '免鉴权')} ·{' '}
                   {item.last_check_status ? checkLabels[item.last_check_status] : '未自检'}
                 </small>
-                {item.last_check_at && <small>{new Date(item.last_check_at).toLocaleString()}</small>}
+                {item.last_check_at && (
+                  <small>{new Date(item.last_check_at).toLocaleString()}</small>
+                )}
               </button>
             ))
           )}
@@ -272,33 +434,17 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
           <div className="between">
             <h2>{id ? '编辑配置' : '新增配置'}</h2>
             <div className="segments">
-              <button
-                aria-pressed={!enabled}
-                onClick={() =>
-                  enabled &&
-                  update(
-                    {
-                      provider_mode: 'disabled',
-                      base_url: undefined,
-                      preset_type: undefined,
-                      model_name: undefined,
-                      timeout_sec: undefined,
-                    },
-                    true,
-                  )
-                }
-              >
-                纯规则
-              </button>
-              <button
-                aria-pressed={enabled}
-                onClick={() =>
-                  !enabled &&
-                  update({ provider_mode: 'byom_api', preset_type: 'openai_compatible' }, true)
-                }
-              >
-                自带 API
-              </button>
+              {(['disabled', 'byom_api', 'local_cli_agent', 'http_mcp_agent'] as const).map(
+                (mode, i) => (
+                  <button
+                    key={mode}
+                    aria-pressed={form.provider_mode === mode}
+                    onClick={() => switchMode(mode)}
+                  >
+                    {['纯规则', '自带 API', '本机 CLI', 'HTTP / MCP'][i]}
+                  </button>
+                ),
+              )}
             </div>
           </div>
           <div className="fields">
@@ -393,6 +539,110 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
                 <Notice tone="missing">接收方已变化，旧凭证不会沿用。请为新接收方重新授权。</Notice>
               )}
             </>
+          ) : agent ? (
+            <>
+              <div className="fields">
+                <label>
+                  受管目录 *
+                  <select
+                    id="agent-entry"
+                    disabled={restricted || !catalog}
+                    value={form.allowlist_id ?? ''}
+                    onChange={(e) =>
+                      switchMode(
+                        form.provider_mode,
+                        catalog?.items.find(
+                          (a) =>
+                            a.provider_mode === form.provider_mode &&
+                            a.allowlist_id === e.target.value,
+                        ),
+                      )
+                    }
+                  >
+                    <option value="" disabled>
+                      请先检测并选择
+                    </option>
+                    {!entry && form.allowlist_id && (
+                      <option disabled value={form.allowlist_id}>
+                        {form.allowlist_id} · 待核对
+                      </option>
+                    )}
+                    {catalog?.items
+                      .filter((a) => a.provider_mode === form.provider_mode)
+                      .map((a) => (
+                        <option
+                          key={a.allowlist_id}
+                          value={a.allowlist_id}
+                          disabled={!available(a)}
+                        >
+                          {a.label} · {a.allowlist_id} · {a.availability}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <label>
+                  核准模型 *
+                  <select
+                    id="model-name"
+                    value={form.model_name ?? ''}
+                    disabled={restricted || !entry || !available(entry)}
+                    onChange={(e) => update({ model_name: e.target.value })}
+                  >
+                    <option value="" disabled>
+                      选择核准模型
+                    </option>
+                    {form.model_name && !entry?.models.includes(form.model_name) && (
+                      <option disabled value={form.model_name}>
+                        {form.model_name} · 待核对
+                      </option>
+                    )}
+                    {entry?.models.map((m) => (
+                      <option key={m}>{m}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  超时（秒）
+                  <input
+                    id="model-time"
+                    type="number"
+                    min="1"
+                    placeholder="服务默认值"
+                    value={form.timeout_sec ?? ''}
+                    onChange={(e) =>
+                      update({ timeout_sec: e.target.value ? Number(e.target.value) : undefined })
+                    }
+                  />
+                </label>
+                {form.provider_mode === 'http_mcp_agent' && (
+                  <div>
+                    受管端点 ·{' '}
+                    <code>
+                      {entry?.endpoint ??
+                        entry?.base_url ??
+                        ((!receiverChanged && current?.base_url) || '由服务端解析')}
+                    </code>
+                    {requiresSecret(entry) && (
+                      <div className="row">
+                        <button
+                          id="model-key"
+                          disabled={restricted || !approved(form, entry)}
+                          onClick={() => setDialog('key')}
+                        >
+                          {mask ? '更换' : '填写'} Key
+                        </button>
+                        {mask}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+              {!approved(form, entry) && (
+                <p>
+                  请检测本机 Agent 后核对可用目录与模型。<button onClick={detect}>重新检测</button>
+                </p>
+              )}
+            </>
           ) : (
             <p>纯规则不调用外部模型。保留确定性检查，动态范围由项目规则决定。</p>
           )}
@@ -412,7 +662,11 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
                 </button>
               )}
             </div>
-            <button className="primary" onClick={save} disabled={!dirty || badLocal}>
+            <button
+              className="primary"
+              onClick={save}
+              disabled={!dirty || badLocal || (agent && !approved(form, entry))}
+            >
               {action.busy === 'save' ? '保存中…' : '保存配置'}
             </button>
           </div>
@@ -423,7 +677,14 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
             <h2>模型自检</h2>
             <button
               onClick={test}
-              disabled={!enabled || dirty || !!badLocal || !!(project && !context) || !!needsKey}
+              disabled={
+                (!enabled && !agent) ||
+                !!invalid ||
+                dirty ||
+                !!badLocal ||
+                !!(project && !context) ||
+                !!needsKey
+              }
             >
               {action.busy === 'check' ? '检测中…' : '一键自检'}
             </button>
@@ -461,7 +722,10 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
           </div>
           <Notice>{projects.error}</Notice>
           {badLocal && (
-            <Notice>严格离线仅允许已声明无云转发的回环模型。请修正地址和声明，或切换纯规则。</Notice>
+            <Notice>
+              {agent ? '严格离线已阻止 CLI/MCP。' : '严格离线仅允许已声明无云转发的回环模型。'}
+              <button onClick={() => switchMode('disabled')}>切换纯规则</button>
+            </Notice>
           )}
           <Results
             check={check}
@@ -471,9 +735,57 @@ export function Models({ projectId, strict = false }: { projectId?: string; stri
           />
         </fieldset>
       </div>
+      <section className="panel stack" id="routing">
+        <div className="between">
+          <h2 tabIndex={-1} id="routing-title">
+            按节点模型路由
+          </h2>
+          <label>
+            所属项目
+            <select
+              value={project}
+              disabled={pending || !!projects.error}
+              onChange={(e) => {
+                setProject(e.target.value)
+                setHistorical(!!check)
+              }}
+            >
+              <option value="">请选择项目</option>
+              {projects.data?.map((p) => (
+                <option key={p.project_id} value={p.project_id}>
+                  {p.name} · {p.project_id}
+                  {p.strict_offline ? ' · 严格离线' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        {projects.loading ? (
+          <Skeleton />
+        ) : projects.error ? (
+          <Notice>
+            {projects.error}
+            <button onClick={projects.refresh}>重试</button>
+          </Notice>
+        ) : context ? (
+          <RoutingPanel
+            key={project}
+            project={project}
+            profiles={list}
+            restricted={restricted}
+            locked={pending || !!profiles.error}
+          />
+        ) : (
+          <p>
+            {projects.data?.length
+              ? '请选择所属项目。自检也将使用此项目的离线策略。'
+              : '暂无项目，请先创建项目。'}
+          </p>
+        )}
+      </section>
       {dialog && (
         <SecretDialog
-          binding={id ? { scope: 'ai', ai_profile_id: id } : { scope: 'ai' }}
+          binding={id && !receiverChanged ? { scope: 'ai', ai_profile_id: id } : { scope: 'ai' }}
           close={() => setDialog(undefined)}
           done={(value) => {
             setDialog(undefined)

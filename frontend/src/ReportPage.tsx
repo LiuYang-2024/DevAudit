@@ -11,6 +11,7 @@ import {
   useSubmission,
   type Context,
 } from './BatchUI.tsx'
+import { ComparisonPanel } from './ComparisonPanel.tsx'
 import { Tags } from './Workbench.tsx'
 import type { Report } from './types.ts'
 
@@ -99,6 +100,7 @@ function Current({ batch: b, epoch, locked, refresh, setSubmitting }: Context) {
         refresh={refresh}
         setSubmitting={setSubmitting}
       />
+      <ComparisonPanel key={epoch} project={b.project_id} current={b.batch_id} />
       <h2>执行摘要</h2>
       <div className="row">
         <small>每个用例的最后一次结果</small>

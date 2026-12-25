@@ -1,4 +1,11 @@
-import type { Config, Method, ScopedSample, ProbeSource, ContractProbe, RuntimeProbe } from './types.ts'
+import type {
+  Config,
+  Method,
+  ScopedSample,
+  ProbeSource,
+  ContractProbe,
+  RuntimeProbe,
+} from './types.ts'
 import {
   allowsOpenapiUrl,
   methods,
@@ -42,7 +49,9 @@ function Samples({ c, rows, change, setRows }: Pick<Inputs, 'c' | 'rows' | 'chan
           </button>
         </div>
       </div>
-      <p>按参数名精确绑定，同名时优先使用方法、路径与参数名都匹配的限定样本。填入后仍待前置核验。</p>
+      <p>
+        按参数名精确绑定，同名时优先使用方法、路径与参数名都匹配的限定样本。填入后仍待前置核验。
+      </p>
       {rows.map((r, i) => (
         <div key={i} className="sample">
           <input
@@ -50,7 +59,9 @@ function Samples({ c, rows, change, setRows }: Pick<Inputs, 'c' | 'rows' | 'chan
             aria-label="参数名"
             value={r.name}
             placeholder="report_id"
-            onChange={(e) => setRows(rows.map((x, j) => (i === j ? { ...r, name: e.target.value } : x)))}
+            onChange={(e) =>
+              setRows(rows.map((x, j) => (i === j ? { ...r, name: e.target.value } : x)))
+            }
           />
           <input
             aria-label="样本值"
@@ -124,7 +135,9 @@ export function Materials(props: Inputs) {
           id={key}
           aria-required={required}
           placeholder={
-            key === 'openapi_ref' && allowsOpenapiUrl(c) ? '相对路径或 HTTP(S) 地址' : '授权根相对路径'
+            key === 'openapi_ref' && allowsOpenapiUrl(c)
+              ? '相对路径或 HTTP(S) 地址'
+              : '授权根相对路径'
           }
           value={c[key] ?? ''}
           onChange={(e) => change({ [key]: e.target.value })}
@@ -140,6 +153,23 @@ export function Materials(props: Inputs) {
         {c.mode !== 'blackbox' &&
           path('source_dir', '源码目录（只读）', c.mode === 'whitebox' || !c.openapi_ref)}
         {path('openapi_ref', 'OpenAPI', c.mode === 'blackbox' || (staticOnly && !c.source_dir))}
+        <div className="row items-end col-span-full">
+          <label className="grow">
+            手工 Markdown 接口文档（可选）
+            <input
+              id="manual_api_doc_path"
+              placeholder="docs/api.md"
+              value={c.manual_api_doc_path ?? ''}
+              onChange={(e) => change({ manual_api_doc_path: e.target.value })}
+            />
+          </label>
+          <button
+            disabled={c.manual_api_doc_path == null}
+            onClick={() => change({ manual_api_doc_path: null })}
+          >
+            清空
+          </button>
+        </div>
         {path('requirements_path', '需求文档（业务判断必填）')}
         {path('contract_rules_path', '契约规范')}
         {path('arch_doc_path', '架构文档')}

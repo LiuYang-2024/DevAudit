@@ -16,7 +16,11 @@ export function BatchPage({
   p,
   b,
   tab,
+  finding,
+  page,
 }: {
+  finding?: string
+  page?: number
   p: string
   b: string
   tab: 'workbench' | 'privacy' | 'plan' | 'report'
@@ -28,6 +32,7 @@ export function BatchPage({
   const [message, setMessage] = useState<BatchEvent>()
   const [offline, setOffline] = useState(false)
   const [confirm, setConfirm] = useState<number>()
+  const [model, setModel] = useState<string>()
   const [refill, setRefill] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [intent] = useState(() => new Intent())
@@ -140,6 +145,9 @@ export function BatchPage({
       () => void refresh(),
     )
   }
+  const missingModels = Array.from(new Set(batch.missing_ai_profile_ids))
+  const frozen = (id: string) =>
+    !!id && (!batch.routing || Object.values(batch.routing.effective).includes(id))
   const canRefill =
     roles?.length && !cancel_requested && ['DYNAMIC_TESTING', 'WAITING_HUMAN'].includes(status)
   return (
@@ -236,6 +244,26 @@ export function BatchPage({
           </Notice>
         )}
         <Notice>{error || action.error}</Notice>
+        {batch.routing && work && (
+          <details>
+            <summary>冻结路由 · r{batch.routing.revision}</summary>
+            {Object.entries(batch.routing.effective).map(([node, id]) => (
+              <p key={node}>
+                {node} · {id ?? '未启用'}
+              </p>
+            ))}
+          </details>
+        )}
+        {status === 'WAITING_PRIVACY' &&
+          !cancel_requested &&
+          missingModels.map((id) => (
+            <div className="row" key={id}>
+              待补模型凭证 · <code>{id}</code>
+              <button disabled={locked || submitting || !frozen(id)} onClick={() => setModel(id)}>
+                {frozen(id) ? '补填原绑定' : '原绑定失效'}
+              </button>
+            </div>
+          ))}
         {work && !!canRefill && (
           <div className="row">
             待补凭证 · {roles!.join('、')}
@@ -246,7 +274,7 @@ export function BatchPage({
         )}
       </header>
       {work ? (
-        <Workbench {...context} />
+        <Workbench {...context} initial={finding} initialPage={page} />
       ) : tab === 'privacy' ? (
         <Privacy {...context} key={batch.version} />
       ) : tab === 'plan' ? (
@@ -254,6 +282,20 @@ export function BatchPage({
       ) : (
         <ReportPage {...context} />
       )}
+      {model &&
+        frozen(model) &&
+        missingModels.includes(model) &&
+        status === 'WAITING_PRIVACY' &&
+        !cancel_requested && (
+          <SecretDialog
+            binding={{ scope: 'ai', ai_profile_id: model }}
+            close={() => setModel(undefined)}
+            done={() => {
+              setModel(undefined)
+              void refresh()
+            }}
+          />
+        )}
       {work && !!canRefill && refill && (
         <SecretDialog
           binding={{ scope: 'target', batch_id: b, roles: roles! }}
