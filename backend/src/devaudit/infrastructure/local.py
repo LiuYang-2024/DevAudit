@@ -43,6 +43,7 @@ DENY = {
     "$recycle.bin",
 }
 DOCUMENTS = (
+    "manual_api_doc_path",
     "requirements_path",
     "openapi_ref",
     "contract_rules_path",
@@ -301,6 +302,9 @@ class LocalInputs:
                 endpoint(name)
                 continue
             path = self.path(name, c["exclude_globs"], key == "source_dir")
+            if key == "manual_api_doc_path":
+                require(path.suffix.lower() == ".md", UNSAFE)
+                self.bytes(name, c).decode("utf-8-sig")
             c[key] = "./" + path.relative_to(self.root).as_posix()
         return c
 
@@ -435,6 +439,7 @@ class LocalInputs:
             "routes": routes,
             "files": files,
             "requirements": docs.get("requirements_path", ""),
+            "manual": docs.get("manual_api_doc_path"),
             "history": docs.get("test_records_path", ""),
             "rules": rules,
         }

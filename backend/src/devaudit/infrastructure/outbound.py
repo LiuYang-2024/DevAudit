@@ -13,6 +13,7 @@ import httpx
 
 from devaudit.domain.safety import Problem, canonical, require
 
+from . import agents
 from .local import OFFLINE, UNSAFE, endpoint
 
 
@@ -42,6 +43,13 @@ def tls_context():
 
 
 async def exchange(method, url, headers, timeout, *, local=True, content=None):
+    query = None
+    if (
+        local
+        and method == "GET"
+        and re.fullmatch(r"http://127\.0\.0\.1:\d+/reports\?page=(1|0|-1)", url)
+    ):
+        url, query = url.split("?")
     parsed, port = model_endpoint(url, local)
     async with asyncio.timeout(timeout):
         addresses = await asyncio.get_running_loop().getaddrinfo(
@@ -73,6 +81,7 @@ async def exchange(method, url, headers, timeout, *, local=True, content=None):
                 method,
                 target,
                 content=content,
+                params=query,
                 headers={
                     **headers,
                     "Host": parsed.netloc,
@@ -93,7 +102,38 @@ async def exchange(method, url, headers, timeout, *, local=True, content=None):
 
 
 class OpenAICompatAdapter:
+    def detect(self):
+        rows, warnings = agents.catalog(model_endpoint)
+        return dict(
+            items=[
+                {k: v for k, v in item.items() if k not in ("fingerprint", "policy")}
+                for item in rows.values()
+            ],
+            warnings=warnings,
+        )
+
+    def managed(self, profile, strict):
+        require(not strict, OFFLINE)
+        item = agents.catalog(model_endpoint)[0].get(profile["allowlist_id"])
+        require(
+            item
+            and item["availability"] == "available"
+            and item["provider_mode"] == profile["provider_mode"]
+            and profile["model_name"] in item["models"]
+        )
+        policy = item["policy"]
+        require(bool(profile.get("secret_ref")) == policy.get("requires_secret", False))
+        return item
+
     def validate(self, profile, strict):
+        if profile["provider_mode"].endswith("_agent"):
+            item = self.managed(profile, strict)
+            require(
+                profile["base_url"] == item["policy"].get("base_url")
+                and profile.get("fingerprint", item["fingerprint"])
+                == item["fingerprint"]
+            )
+            return item["fingerprint"]
         require(
             profile["provider_mode"] == "byom_api"
             and (not strict or profile["declared_strict_local"]),
@@ -115,6 +155,12 @@ class OpenAICompatAdapter:
     def envelope(self, profile, strict, prompt):
         self.validate(profile, strict)
         model = profile["model_name"]
+        if profile["provider_mode"].endswith("_agent"):
+            return {
+                "model": model,
+                "url": profile["base_url"] or "cli:" + profile["allowlist_id"],
+                "body": prompt,
+            }
         base = profile["base_url"].rstrip("/")
         preset = profile["preset_type"]
         if preset == "gemini":
@@ -150,6 +196,26 @@ class OpenAICompatAdapter:
             UNSAFE,
         )
         headers = {"Content-Type": "application/json"}
+        if profile["provider_mode"].endswith("_agent"):
+            if key:
+                headers["Authorization"] = "Bearer " + key
+            if profile["provider_mode"] == agents.CLI:
+                raw = await agents.invoke(
+                    self.managed(profile, strict)["policy"],
+                    envelope["body"],
+                    profile["timeout_sec"],
+                )
+            else:
+                status, _, raw = await exchange(
+                    "POST",
+                    expected["url"],
+                    headers,
+                    profile["timeout_sec"],
+                    local=False,
+                    content=canonical(envelope["body"]).encode(),
+                )
+                require(200 <= status < 300, "MODEL_UNAVAILABLE")
+            return agents.decode(raw)
         preset = profile["preset_type"]
         if key:
             if preset == "gemini":
@@ -179,6 +245,34 @@ class OpenAICompatAdapter:
             return result
         except (ValueError, TypeError, KeyError, IndexError, RecursionError):
             raise Problem("INVALID_MODEL_JSON") from None
+
+    def contract_status(self, method, path, status, expected):
+        # No generation or transport. Verify one observed status against the approved operation.
+        from datetime import timedelta
+
+        import schemathesis
+        from schemathesis.core.failures import FailureGroup
+        from schemathesis.specs.openapi.checks import status_code_conformance
+
+        responses = {str(code): {"description": "approved"} for code in expected}
+        route = path.partition("?")[0]
+        spec = {
+            "openapi": "3.1.0",
+            "info": {"title": "Approved", "version": "1"},
+            "paths": {route: {method.lower(): {"responses": responses}}},
+        }
+        case = schemathesis.openapi.from_dict(spec)[route][method].Case()
+        observation = httpx.Response(
+            status,
+            request=httpx.Request(method, "http://127.0.0.1" + path),
+            content=b"",
+        )
+        observation.elapsed = timedelta(0)
+        try:
+            case.validate_response(observation, checks=[status_code_conformance])
+        except FailureGroup:
+            return False
+        return True
 
     async def target(self, base, case, path, auth, key):
         endpoint(base, True)

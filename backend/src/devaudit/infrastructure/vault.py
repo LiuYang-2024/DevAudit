@@ -38,6 +38,9 @@ class Vault:
         conflict(self.owns(("ai", owner[1], None), ref))
         pool[ref] = (owner, pool[ref][1])
 
+    def remove_target(self, ref):
+        self.forget_unused(self.pools["target"].pop(ref, None))
+
     def remove(self, ref):
         self.forget_unused(self.pools["ai"].pop(ref, None))
 

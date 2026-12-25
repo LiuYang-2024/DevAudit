@@ -179,7 +179,9 @@ def main(argv=None):
     clean.add_argument("--dry-run", action="store_true")
     bench = commands.add_parser("eval")
     bench.add_argument("--suite", choices=["demo-report-app"], required=True)
-    bench.add_argument("--experiment", choices=["E0-static", "E0", "E1"], required=True)
+    bench.add_argument(
+        "--experiment", choices=["E0-static", "E0", "E1", "E1b"], required=True
+    )
     bench.add_argument("--database", type=Path, default=Path("data/eval.db"))
     argv = sys.argv[1:] if argv is None else argv
     try:
@@ -208,12 +210,19 @@ def dispatch(args):
     service = service_for(SUITE, args.database, None)
 
     def gold():
-        return json.loads(service.inputs.bytes("golden.json", {"exclude_globs": []}))
+        rows = json.loads(service.inputs.bytes("golden.json", {"exclude_globs": []}))
+        if args.experiment == "E1b":
+            rows.extend(
+                json.loads(
+                    service.inputs.bytes("golden-m1b.json", {"exclude_globs": []})
+                )
+            )
+        return rows
 
     if args.experiment == "E0-static":
         result = evaluate(service, gold)
     else:
-        with lab(SUITE) as sandbox:
+        with lab(SUITE, teaching_pages=args.experiment == "E1b") as sandbox:
             result = evaluate_dynamic(service, gold, sandbox, args.experiment)
     print(canonical(result))
     return 0 if result["passed"] else 1

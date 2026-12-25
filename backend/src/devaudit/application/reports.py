@@ -4,6 +4,7 @@ from devaudit.domain.evidence import primary_attempt, runtime_fields
 from devaudit.domain.safety import conflict, require
 from devaudit.domain.verdict import MATCH, VERDICTS, delivery
 
+from . import comparison
 from .base import now, pick, uid
 from .projects import Projects
 from .purge import trim_report
@@ -15,7 +16,7 @@ def summary(row):
         case_id=row["test_case_id"],
         **pick(
             row,
-            "attempt_no role is_mutating exec_status actual_status duration_ms error_code",
+            "runner attempt_no role is_mutating exec_status actual_status duration_ms error_code",
         ),
     )
 
@@ -92,7 +93,8 @@ class EvidenceLinks:
         return [
             a
             for a in self.by_checkpoint[entry["checkpoint_id"]]
-            if (not payload.get("attempt_id") or a["id"] == payload["attempt_id"])
+            if a["runner"] == payload.get("runner", "httpx")
+            and (not payload.get("attempt_id") or a["id"] == payload["attempt_id"])
             and (
                 not payload.get("test_case_id")
                 or a["test_case_id"] == payload["test_case_id"]
@@ -177,7 +179,7 @@ class Reports(Projects):
             }
         detail = (
             finding_view(f)
-            | pick(payload, "requirement diff code_location")
+            | pick(payload, "requirement diff code_location locations")
             | {
                 "exchange": exchange,
                 "attempts_summary": list(map(summary, linked)),
@@ -196,7 +198,8 @@ class Reports(Projects):
         )
         bid = b["id"]
         rev = b["report_revision"] + 1
-        records = attempts(tx, bid)
+        all_records = attempts(tx, bid)
+        records = [a for a in all_records if a["runner"] == "httpx"]
         cases = tx.rows("test_cases", batch_id=bid)
         entries = finding_views(tx, b, cases, records)
         history = [
@@ -249,10 +252,19 @@ class Reports(Projects):
             counts=counts(tx, bid),
             by_status=dict(Counter(last.values())),
             case_attempts_summary=list(map(summary, records)),
+            extension_attempts=[
+                summary(a)
+                | {"sample": (a["assertion_details_json"] or {}).get("sample")}
+                for a in all_records
+                if a["runner"] == "schemathesis"
+            ],
             untested=untested,
             exceptions=[
                 r for r in latest.values() if r["decision"] == "approve_exception"
             ],
+            compare_entries=comparison.entries(
+                tx, b, entries, cases, all_records, latest
+            ),
             entries=entries,
             reviews=history,
         )

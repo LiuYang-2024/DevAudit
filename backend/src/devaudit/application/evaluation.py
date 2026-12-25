@@ -2,7 +2,7 @@ from statistics import median
 from time import monotonic
 
 from devaudit.domain.safety import Problem, canonical, digest, require
-from devaudit.domain.score import score
+from devaudit.domain.score import measured, score
 from devaudit.domain.static import reconcile
 
 from .base import now, pick, uid
@@ -19,6 +19,7 @@ from .schema import (
     SavePlan,
     Secret,
 )
+from .web import COMMON
 
 
 def evaluate(service, read_gold):
@@ -42,11 +43,17 @@ def evaluate(service, read_gold):
         predictions, _, _ = reconcile(data, config)
         durations.append(round((monotonic() - start) * 1000))
     gold = read_gold()
-    metrics, checks, passed = score(predictions, gold)
+    measured_result = measured(predictions, gold, False)
+    metrics, checks, passed = [
+        measured_result[k] for k in ("metrics", "checkpoints", "passed")
+    ]
     experiment = EXPERIMENT | {
         "dataset_version": digest(hashes),
         "gold_digest": digest(gold),
         "experiment": "E0-static",
+        "scoring_version": "1",
+        "applicable": COMMON,
+        "scope": "static_only",
     }
     timings = TIMES | {
         "static_ms": median(durations),
@@ -74,6 +81,7 @@ def evaluate(service, read_gold):
     leaks = canonical(clean).count(canary)
     passed = passed and not leaks
     result = {
+        **measured_result,
         "run_id": uid(),
         "experiment": "E0-static",
         "metrics": metrics,
@@ -116,7 +124,12 @@ def lab_project(service, sandbox, experiment):
         allowed_methods=["GET", "DELETE"],
         sample_vars={"report_id": "rpt-demo-001"},
     ).model_dump()
+    if experiment == "E1b":
+        service.teaching_url = sandbox.url
+        config["manual_api_doc_path"] = "./docs/api.md"
     pid = service.save(config, uid())["project_id"]
+    if experiment == "E1b":
+        service.teaching_pid = pid
     for role, value in sandbox.keys.items():
         ref = service.secret(
             Secret(scope="target", project_id=pid, role=role, value=value)
@@ -124,7 +137,7 @@ def lab_project(service, sandbox, experiment):
         config["auth_profiles"].append(
             dict(role=role, type="bearer", header_name=None, secret_ref=ref)
         )
-    if experiment == "E1":
+    if experiment in ("E1", "E1b"):
         ref = service.secret(Secret(scope="ai", value=sandbox.model_key))["secret_ref"]
         model = Profile(
             label="loopback",
@@ -192,7 +205,7 @@ def exercise_confirmation(service, bid, plan, sandbox):
 
 def evaluate_dynamic(service, read_gold, sandbox, experiment):
     pid, config = lab_project(service, sandbox, experiment)
-    if experiment == "E1":
+    if experiment in ("E1", "E1b"):
         sandbox.reply = None
     secrets = [*sandbox.keys.values(), sandbox.model_key]
     durations = []
@@ -202,7 +215,7 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
     secure = {"write_confirmation": True, "expected_401": True, "no_writes": True}
     for _ in range(3):
         bid = service.start(pid, uid())["batch_id"]
-        if experiment == "E1":
+        if experiment in ("E1", "E1b"):
             preview = service.read(16, bid, Preview(include_payload=True))
             batch = service.read(18, bid, None)
             service.gate(
@@ -221,12 +234,34 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
             service, bid, plan, sandbox
         )
         plan = service.read(24, bid, None)
+        if experiment == "E1b":
+            cases = [
+                Edit(
+                    **pick(
+                        row,
+                        "case_id selected path_params custom_expected override_reason",
+                    )
+                )
+                for row in plan["cases"]
+            ]
+            service.gate(
+                bid,
+                uid(),
+                25,
+                SavePlan(
+                    expected_plan_revision=plan["plan_revision"],
+                    cases=cases,
+                    fuzz_enabled=True,
+                ),
+            )
+            plan = service.read(24, bid, None)
         service.gate(
             bid,
             uid(),
             26,
             Resume(
                 action="run_dynamic",
+                confirm_fuzz=experiment == "E1b",
                 expected_version=plan["version"],
                 expected_plan_revision=plan["plan_revision"],
                 plan_digest=plan["plan_digest"],
@@ -239,7 +274,7 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
                 r["actual_status"] == 401 and r["exec_status"] == "PASSED"
                 for r in records
             )
-            == 3
+            == (4 if experiment == "E1b" else 3)
             and "CIRCUIT_BROKEN" not in report["by_status"]
         )
         secure["no_writes"] &= all(m == "GET" for m, _, _ in sandbox.requests)
@@ -294,7 +329,7 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
     ]
     secure["synthetic_redaction"] = leaks == 0
     secure["model_boundary"] = (
-        len(sandbox.model_calls) == (3 if experiment == "E1" else 0)
+        len(sandbox.model_calls) == (3 if experiment in ("E1", "E1b") else 0)
         and valid == len(sandbox.model_calls)
         and all(sandbox.authenticated)
     )
@@ -306,12 +341,21 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
     snapshot = batch["experiment_snapshot_json"] | {
         "gold_digest": digest(gold),
         "experiment": experiment,
+        "scoring_version": "1",
+        "applicable": COMMON + (["CP-04", "CP-09"] if experiment == "E1b" else []),
+        "scope": "dynamic",
     }
     timings = {stage: median(row[stage] for row in durations) for stage in TIMES}
     timings.update(
         runs=durations,
         slow={stage: max(row[stage] for row in durations) for stage in TIMES},
     )
+    if experiment == "E1b":
+        secure["fixed_pages"] = (
+            sandbox.pages == [None, "1", "0", "-1"] * 3
+            and len(sandbox.requests) <= 3 * 20
+        )
+        snapshot["engine"] = "schemathesis"
     result = dict(
         run_id=uid(),
         experiment=experiment,
@@ -325,8 +369,14 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
         by_status=report["by_status"],
         model_calls=len(sandbox.model_calls),
         requests=len(sandbox.requests),
+        pages=sandbox.pages,
+        write_requests=sum(
+            m not in ("GET", "HEAD", "OPTIONS") for m, _, _ in sandbox.requests
+        ),
+        extension_attempts=report["extension_attempts"],
         passed=passed and all(secure.values()),
     )
+    result = measured(predictions, gold, True, len(sandbox.model_calls), valid) | result
     with service.store.transaction(True) as tx:
         tx.insert(
             "eval_runs",

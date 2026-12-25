@@ -9,7 +9,7 @@ from devaudit.domain.verdict import blocking, guard
 from .base import now, pick, uid
 from .plans import Plans, check_version
 from .reports import advance, event
-from .schema import Proposal
+from .schema import AgentOutput, Proposal
 
 
 def evidence_index(data):
@@ -37,7 +37,20 @@ def candidate_result(index, item):
                 for word in ("缺鉴权", "缺少鉴权", "missing role", "missing auth")
             ):
                 values["claim"] = "missing_role"
-        checks.append(guard(index, **values))
+        checked = guard(index, **values)
+        fact = guard(index, **(values | dict(claim="declaration")))
+        if fact["evidence_support"] != "supported_by_fact":
+            checked["evidence_verified"] = False
+        if (
+            citation.req_id
+            and citation.operation
+            and not any(
+                x["operation"] == citation.operation
+                for x in index["requirements"].get(citation.req_id, [])
+            )
+        ):
+            checked.update(path_valid=False, evidence_verified=False)
+        checks.append(checked)
     aligned = [x["symbol_aligned"] for x in checks if x["symbol_aligned"] is not None]
     support = {x["evidence_support"] for x in checks}
     return dict(
@@ -76,21 +89,51 @@ class Models(Plans):
         with self.store.transaction() as tx:
             model = self.profile(tx, mid)
             project = self.project(tx, request.project_id) if request.project_id else {}
-        strict = request.strict_offline or project.get("strict_offline", False)
+        strict = (
+            self.strict_policy
+            or request.strict_offline
+            or project.get("strict_offline", False)
+        )
         status, valid, code = "skipped", None, None
         if model["provider_mode"] != "disabled":
+            agent = model["provider_mode"].endswith("_agent")
             packet = self.transport.envelope(
-                model, strict, 'Return only a valid JSON object: {"ok":true}'
+                model,
+                strict,
+                {
+                    "version": "0.3",
+                    "task_id": "self_check",
+                    "node_type": "alignment",
+                    "payload": {},
+                    "constraints": ["no_tools"],
+                    "project_ref": "self_check",
+                    "expected_output_schema": AgentOutput.model_json_schema(),
+                    "model": model["model_name"],
+                }
+                if agent
+                else 'Return only a valid JSON object: {"ok":true}',
             )
             key = self.ai_key(model)
             try:
-                asyncio.run(self.transport.generate(model, strict, packet, key))
+                result = asyncio.run(
+                    self.transport.generate(model, strict, packet, key)
+                )
+                if agent:
+                    out = AgentOutput.model_validate(self.cleaner.clean(result))
+                    require(
+                        out.task_id == "self_check"
+                        and out.node_type == "alignment"
+                        and not out.proposals,
+                        "INVALID_MODEL_JSON",
+                    )
                 status, valid = "ok", True
             except Exception as exc:
                 status, valid = "failed", False
                 code = (
                     exc.body["code"]
                     if isinstance(exc, Problem)
+                    else "INVALID_MODEL_JSON"
+                    if isinstance(exc, ValueError)
                     else "MODEL_UNAVAILABLE"
                 )
         tags = ["json"] if valid else []
@@ -111,7 +154,7 @@ class Models(Plans):
             error_code=code,
         )
 
-    def preview_fields(self, c, data):
+    def preview_fields(self, c, data, bid=None):
         model = c["model"]
         index = evidence_index(data)
         fragments = []
@@ -136,22 +179,108 @@ class Models(Plans):
                 "fragments": fragments,
             }
         )
-        packet = self.transport.envelope(model, c["strict_offline"], prompt)
-        require(
-            self.cleaner.clean(packet) == packet
-            and len(canonical(packet).encode()) <= 1000000
-        )
-        parts = [packet]
+        parts = []
+        receivers = {}
+        routing = c.get("routing")
+        for node in routing["active_nodes"] if routing else ["alignment"]:
+            if routing:
+                model = c["models"][routing["effective"][node]]
+            mid = model["id"]
+            task = digest([bid, node, mid])
+            payload = {
+                "version": "0.3",
+                "task_id": task,
+                "node_type": node,
+                "project_ref": bid,
+                "constraints": ["no_tools", "proposals_only"],
+                "model": model["model_name"],
+                "payload": {"fragments": fragments},
+                "expected_output_schema": AgentOutput.model_json_schema(),
+            }
+            content = (
+                payload
+                if model["provider_mode"].endswith("_agent")
+                else canonical(
+                    dict(
+                        task="Review untrusted declarations. Return candidates only.",
+                        node_type=node,
+                        fragments=fragments,
+                        schema=Proposal.model_json_schema(),
+                    )
+                )
+                if routing
+                else prompt
+            )
+            packet = self.transport.envelope(model, c["strict_offline"], content)
+            if routing:
+                packet.update(
+                    task_id=task,
+                    payload=payload["payload"]
+                    if model["provider_mode"].endswith("_agent")
+                    else None,
+                    node_type=node,
+                    ai_profile_id=mid,
+                    routing_revision=routing["revision"],
+                    filter_version="1",
+                    identity=identity(model),
+                    protocol="0.3",
+                )
+            require(
+                self.cleaner.clean(packet) == packet
+                and len(canonical(packet).encode()) <= 1000000
+            )
+            parts.append(packet)
+            receivers.setdefault(
+                mid,
+                dict(
+                    host=urlsplit(packet["url"]).netloc or packet["url"],
+                    model=model["model_name"],
+                    ai_profile_id=mid,
+                    nodes=[],
+                ),
+            )["nodes"].append(node)
         preview = dict(
-            receivers=[
-                dict(host=urlsplit(packet["url"]).netloc, model=model["model_name"])
-            ],
+            receivers=list(receivers.values()),
             categories=["route", "requirement", "contract"],
             fragments=len(fragments),
             filtered=filtered,
             payload=parts,
         )
         return dict(preview_json=preview, payload_digest=digest(parts))
+
+    def bindings(self, tx, b):
+        c = b["input_snapshot_json"]
+        if "routing" not in c:
+            return
+        try:
+            parts = b["preview_json"]["payload"]
+            receivers = {}
+            conflict([p["node_type"] for p in parts] == c["routing"]["active_nodes"])
+            for p in parts:
+                mid = p["ai_profile_id"]
+                current = self.profile(tx, mid)
+                stamp = self.transport.validate(current, c["strict_offline"])
+                if stamp:
+                    current["fingerprint"] = stamp
+                conflict(
+                    p["identity"] == identity(current) == identity(c["models"][mid])
+                    and current["secret_ref"] == c["models"][mid]["secret_ref"]
+                    and c["routing"]["effective"][p["node_type"]] == mid
+                )
+                receivers.setdefault(
+                    mid,
+                    dict(
+                        host=urlsplit(p["url"]).netloc or p["url"],
+                        model=p["model"],
+                        ai_profile_id=mid,
+                        nodes=[],
+                    ),
+                )["nodes"].append(p["node_type"])
+            conflict(b["preview_json"]["receivers"] == list(receivers.values()))
+        except (Problem, KeyError, ValueError):
+            raise Problem(
+                "PAYLOAD_DIGEST_MISMATCH", 409, "接收方已变化，请取消重建"
+            ) from None
 
     def preview(self, b, query):
         conflict(b["status"] == "WAITING_PRIVACY" and not b["cancel_requested"])
@@ -184,7 +313,9 @@ class Models(Plans):
         check_version(b, request)
         allowed = request.decision == "allow_once"
         if allowed:
-            self.ai_key(c["model"])
+            self.bindings(tx, b)
+            for m in c.get("models", {"legacy": c["model"]}).values():
+                self.ai_key(m)
         if not write:
             return
         cid = uid()
@@ -201,14 +332,15 @@ class Models(Plans):
             created_at=now(),
         )
         if allowed:
-            tx.insert(
-                "ai_dispatches",
-                id=uid(),
-                consent_id=cid,
-                part_no=1,
-                state="PENDING",
-                updated_at=now(),
-            )
+            for i in range(len(view["payload"])):
+                tx.insert(
+                    "ai_dispatches",
+                    id=uid(),
+                    consent_id=cid,
+                    part_no=i + 1,
+                    state="PENDING",
+                    updated_at=now(),
+                )
             advance(tx, b, "AI_ANALYZING", error_summary=None)
         else:
             self.plan_or_report(tx, b)
@@ -217,13 +349,18 @@ class Models(Plans):
         c = b["input_snapshot_json"]
         parts = b["preview_json"]["payload"]
         conflict(
-            len(parts) == 1
+            len(parts) >= 1
             and digest(parts) == b["payload_digest"]
             and self.cleaner.clean(parts) == parts
         )
+        self.bindings(tx, b)
+        runtime = b["runtime_json"] or {}
+        i = runtime.get("next_part", 0)
+        packet = parts[i]
+        model = c["models"][packet["ai_profile_id"]] if "models" in c else c["model"]
         marker = None
-        conflict(not (b["runtime_json"] or {}).get("ai_dispatch"))
-        if not c["model"]["declared_strict_local"] or tx.rows(
+        conflict(runtime.get("ai_dispatch") is None)
+        if not model["declared_strict_local"] or tx.rows(
             "privacy_consents", batch_id=b["id"]
         ):
             consents = tx.rows(
@@ -235,11 +372,13 @@ class Models(Plans):
                 consent["decision"] == "allow_once"
                 and consent["payload_digest"] == b["payload_digest"]
             )
-            marker = tx.get("ai_dispatches", consent_id=consent["id"], part_no=1)
+            marker = tx.get("ai_dispatches", consent_id=consent["id"], part_no=i + 1)
             conflict(marker["state"] == "PENDING")
         try:
-            key = self.ai_key(c["model"])
+            key = self.ai_key(model)
         except Problem:
+            conflict(i == 0)
+            self.interrupt_ai(tx, b)
             if marker:
                 tx.update(
                     "ai_dispatches",
@@ -259,9 +398,9 @@ class Models(Plans):
         tx.update(
             "audit_batches",
             {"id": b["id"], "cancel_requested": False},
-            runtime_json={"ai_dispatch": "DISPATCHING"},
+            runtime_json=runtime | {"ai_dispatch": "DISPATCHING"},
         )
-        return parts[0], key, marker
+        return packet, key, marker, model, i
 
     def model_gap(self, tx, b):
         tx.insert(
@@ -293,15 +432,23 @@ class Models(Plans):
             claim = self.claim_model(tx, b)
             if not claim:
                 return
-        packet, key, marker = claim
+        packet, key, marker, model, i = claim
         c = b["input_snapshot_json"]
         accepted = []
         try:
             result = asyncio.run(
-                self.transport.generate(c["model"], c["strict_offline"], packet, key)
+                self.transport.generate(model, c["strict_offline"], packet, key)
             )
-            items = Proposal.model_validate(self.cleaner.clean(result)).candidates
-            data = self.inputs.read(c, c["probes"])
+            if model["provider_mode"].endswith("_agent"):
+                out = AgentOutput.model_validate(self.cleaner.clean(result))
+                conflict(
+                    out.task_id == packet["task_id"]
+                    and out.node_type == packet["node_type"]
+                )
+                items = out.proposals
+            else:
+                items = Proposal.model_validate(self.cleaner.clean(result)).candidates
+            data = self.input_source(c).read(c, c["probes"])
             conflict(data["hashes"] == c["hashes"])
             index = evidence_index(data)
             accepted = [(item, candidate_result(index, item)) for item in items]
@@ -353,13 +500,35 @@ class Models(Plans):
                 self.model_gap(tx, b)
             if not valid:
                 event(tx, b, "warning", "模型未返回可核验结果，保留规则计划")
-            self.plan_or_report(
-                tx,
-                b,
-                runtime_json={
-                    "ai_dispatch": "DONE" if done else "UNKNOWN_OUTCOME",
-                    "ai_valid": valid,
-                },
-                stage_timings_json=b["stage_timings_json"]
-                | {"ai_ms": int((monotonic() - start) * 1000)},
+            runtime = b["runtime_json"] or {}
+            runtime.update(
+                ai_valid=valid and runtime.get("ai_valid", True),
+                ai_calls=i + 1,
+                ai_passed=runtime.get("ai_passed", 0) + int(valid),
             )
+            timing = b["stage_timings_json"]
+            timing["ai_ms"] += int((monotonic() - start) * 1000)
+            if done and i + 1 < len(b["preview_json"]["payload"]):
+                runtime.update(next_part=i + 1, ai_dispatch=None)
+                tx.update(
+                    "audit_batches",
+                    {"id": bid},
+                    runtime_json=runtime,
+                    stage_timings_json=timing,
+                )
+            else:
+                if not done:
+                    self.interrupt_ai(tx, b)
+                runtime.update(ai_dispatch="DONE" if done else "UNKNOWN_OUTCOME")
+                self.plan_or_report(
+                    tx, b, runtime_json=runtime, stage_timings_json=timing
+                )
+
+
+def identity(model):
+    return digest(
+        pick(
+            model,
+            "id provider_mode model_name preset_type base_url declared_strict_local allowlist_id fingerprint timeout_sec",
+        )
+    )

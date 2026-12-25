@@ -19,6 +19,12 @@ async def local_policy(request: Request, call_next):
         request.scope["headers"].append((b"x-demo-role", role.encode()))
     role = role or request.headers.get("x-demo-role", "anonymous")
     app.state.requests.append((request.method, request.url.path, role))
+    # Isolated E1b reproducer for an archived status-code regression.
+    if getattr(app.state,"teaching_pages",False) and request.method=="GET" and request.url.path=="/reports" and role=="normal_user":
+        page=request.query_params.get("page")
+        app.state.pages.append(page)
+        if page in {"0","-1"}:
+            return JSONResponse({"detail":"known pagination error"},500)
     if request.url.path == "/admin/audit-logs" and role != "admin":
         return JSONResponse(
             {"detail": "admin only"}, 401 if role == "anonymous" else 403

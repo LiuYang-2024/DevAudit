@@ -1,0 +1,4 @@
+[
+  {"id":"CP-04","req_id":"REQ-004","operation":"GET /reports","check":"manual_api","category":"contract_mismatch","verdict":"fail_confirmed","location":"docs/api.md#response"},
+  {"id":"CP-09","req_id":"REQ-002","operation":"GET /reports","check":"pagination","category":"impl_defect","verdict":"fail_confirmed","location":"GET /reports [role=normal_user]"}
+]

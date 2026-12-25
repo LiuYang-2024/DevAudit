@@ -18,16 +18,20 @@ from devaudit.application.base import SafeErrors
 from devaudit.application.schema import (
     Cancel,
     Check,
+    Compare,
     Config,
     Consent,
     Download,
+    Evaluation,
     Filter,
+    History,
     Page,
     Preview,
     Probe,
     Profile,
     Resume,
     Review,
+    Routing,
     SavePlan,
     Secret,
 )
@@ -38,6 +42,12 @@ from .attachments import attachment
 PREFIX = "/api/v1"
 DIST = Path(__file__).resolve().parents[4] / "frontend" / "dist"
 ROUTES = {
+    12: ("GET", "/ai-profiles/detect-local"),
+    14: ("PUT", "/ai-routing"),
+    30: ("GET", "/projects/{project_id}/compare"),
+    32: ("POST", "/eval/runs"),
+    33: ("GET", "/eval/runs"),
+    34: ("GET", "/projects/{project_id}/batches"),
     1: ("GET", "/projects"),
     2: ("POST", "/projects"),
     3: ("GET", "/projects/{project_id}"),
@@ -67,6 +77,8 @@ ROUTES = {
     23: ("POST", "/findings/{finding_id}/review"),
 }
 BODY = {
+    14: Routing,
+    32: Evaluation,
     2: Config,
     4: Config,
     5: Probe,
@@ -160,7 +172,7 @@ def input_for(op, raw, request):
 
 def parse_query(op, r):
     params = unique(r.query_params.multi_items())
-    if op in (1, 8, 21, 16, 29):
+    if op in (1, 8, 21, 16, 29, 30, 33, 34):
         if op == 16:
             for flag in ("include_payload", "download"):
                 if flag in params:
@@ -171,18 +183,36 @@ def parse_query(op, r):
                 require(re.fullmatch("[0-9]{1,12}", params["report_revision"]))
                 params["report_revision"] = int(params["report_revision"])
             return Download.model_validate(params)
-        for key in ("page", "page_size"):
+        for key in (
+            ("page", "page_size", "base_revision", "target_revision")
+            if op == 30
+            else ("page", "page_size")
+        ):
             if key in params:
                 require(re.fullmatch("[0-9]{1,12}", params[key]))
                 params[key] = int(params[key])
-        return (Filter if op == 1 else Preview if op == 16 else Page).model_validate(
-            params
-        )
+        return (
+            Filter
+            if op == 1
+            else Preview
+            if op == 16
+            else Compare
+            if op == 30
+            else History
+            if op == 33
+            else Page
+        ).model_validate(params)
     require(not params)
 
 
 def perform(s, op, rid, key, data, query):
-    if op in {1, 3, 8, 16, 18, 21, 22, 24, 27, 28, 29}:
+    if op == 12:
+        return s.transport.detect()
+    if op == 14:
+        return s.route(data)
+    if op == 32:
+        return s.evaluate_web(data, key)
+    if op in {30, 33, 34, 1, 3, 8, 16, 18, 21, 22, 24, 27, 28, 29}:
         return s.read(op, rid, query)
     if op in {2, 4}:
         return s.save(data.model_dump(), key, rid)
@@ -191,7 +221,9 @@ def perform(s, op, rid, key, data, query):
     if op == 7:
         return s.secret(data)
     if op in {9, 10}:
-        return s.save_profile(data.model_dump() if op == 9 else data, key, rid)
+        return s.save_profile(
+            data.model_dump(exclude_unset=True) if op == 9 else data, key, rid
+        )
     if op == 11:
         return s.delete_profile(rid)
     if op == 13:
@@ -237,7 +269,7 @@ def endpoint(op):
         rid = next(iter(request.path_params.values()), None)
         key = request.headers.get("idempotency-key")
         require(not rid or ID.fullmatch(rid))
-        if op in (2, 9, 15, 17, 20, 23, 25, 26):
+        if op in (2, 9, 15, 17, 20, 23, 25, 26, 32):
             require(
                 len(request.headers.getlist("idempotency-key")) == 1
                 and key
@@ -257,9 +289,15 @@ def endpoint(op):
             return attachment(op, rid, s.cleaner.clean(result), query)
         return JSONResponse(
             s.cleaner.clean(result),
-            status_code={2: 201, 9: 201, 15: 202, 17: 202, 26: 202, 20: 202}.get(
-                op, 200
-            ),
+            status_code={
+                2: 201,
+                9: 201,
+                15: 202,
+                17: 202,
+                26: 202,
+                20: 202,
+                32: 202,
+            }.get(op, 200),
         )
 
     return handle

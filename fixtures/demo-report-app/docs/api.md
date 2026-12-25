@@ -1,2 +1,9 @@
-# 报表列表
-REQ-004 的创建时间字段为 createdAt。
+# GET /reports
+
+REQ-004 报表列表
+
+## Response 200 {#response}
+
+| Field | Type |
+| --- | --- |
+| createdAt | string |

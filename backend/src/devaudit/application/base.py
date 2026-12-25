@@ -30,6 +30,17 @@ def pick(record, fields):
     return {field: record.get(field) for field in fields.split()}
 
 
+def request_digest(op, body):
+    # Keep old successful receipts replayable across the schema upgrade.
+    if op == 2 and body.get("manual_api_doc_path") is None:
+        body = {k: v for k, v in body.items() if k != "manual_api_doc_path"}
+    if op == 9 and body.get("provider_mode") in ("disabled", "byom_api"):
+        from .schema import Profile
+
+        body = Profile.model_validate(body).model_dump(exclude={"allowlist_id"})
+    return digest(body)
+
+
 class Context:
     def __init__(
         self,
@@ -43,6 +54,10 @@ class Context:
         workflow: Workflow,
         threshold=2,
     ):
+        self.teaching_url = None
+        self.teaching_pid = None
+        self.labs = {}
+        self.strict_policy = False
         self.workspace = workspace
         self.store = store
         self.inputs = inputs
@@ -53,6 +68,9 @@ class Context:
         self.workflow = workflow
         require(threshold > 0)
         self.threshold = threshold
+
+    def input_source(self, c):
+        return self.suite_inputs if c.get("evaluation") else self.inputs
 
     def project(self, tx, pid):
         return tx.get("projects", workspace_id=self.workspace, id=pid)
@@ -79,7 +97,7 @@ class Context:
         )
         if records:
             require(
-                records[0]["request_digest"] == digest(body),
+                records[0]["request_digest"] == request_digest(op, body),
                 "IDEMPOTENCY_CONFLICT",
                 409,
                 "幂等键已用于其他内容",
@@ -94,7 +112,7 @@ class Context:
             op_id=op,
             resource_id=resource,
             key=key,
-            request_digest=digest(body),
+            request_digest=request_digest(op, body),
             response_status={
                 2: 201,
                 9: 201,
@@ -103,6 +121,7 @@ class Context:
                 25: 200,
                 26: 202,
                 20: 202,
+                32: 202,
                 23: 200,
             }[op],
             response_body_json=result,

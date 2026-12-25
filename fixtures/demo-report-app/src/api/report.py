@@ -1,8 +1,8 @@
 from fastapi import APIRouter,Depends,Header,HTTPException
-
+from pydantic import BaseModel
 router=APIRouter()
 records={"rpt-demo-001":{"created_at":"2026-01-01"}}
-
+class ReportRow(BaseModel): created_at: str
 def logged_in(x_demo_role:str=Header("anonymous")):
     if x_demo_role not in ("admin","normal_user"):
         raise HTTPException(401)
@@ -16,7 +16,7 @@ def require_admin_scope(role:str=Depends(logged_in)):
 def summary_access(role:str=Depends(require_admin_scope)):
     return role
 
-@router.get("")
+@router.get("",response_model=list[ReportRow])
 def reports(page:int=1,user:str=Depends(logged_in)):
     return list(records.values()) if page>0 else []
 

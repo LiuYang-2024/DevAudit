@@ -5,6 +5,7 @@ from devaudit.domain.safety import Problem, canonical, conflict, digest, require
 from devaudit.domain.static import reconcile, sample_state
 from devaudit.domain.verdict import manifest
 
+from . import comparison, web
 from .base import now, pick, uid
 from .execution import Execution, settle_attempts
 from .plans import export_state, missing_roles, plan_digest, view_case
@@ -40,9 +41,13 @@ def record_plan(tx, b, plan):
         params, state = sample_state(path, method, c)
         mutating = method not in READ or ":write:" in source
         expectations = (
-            {"anonymous": 200}
-            if role == "public"
-            else {"normal_user": 403, role: 200, "anonymous": 401}
+            {"normal_user": 200, "anonymous": 401}
+            if source == "CP-09"
+            else (
+                {"anonymous": 200}
+                if role == "public"
+                else {"normal_user": 403, role: 200, "anonymous": 401}
+            )
         )
         for who, status in expectations.items():
             missing = who != "anonymous" and who not in roles
@@ -104,6 +109,8 @@ class Service(Execution):
             ):
                 continue
             pid = project["id"]
+            if pid == self.eval_pid:
+                continue
             b = max(
                 tx.rows("audit_batches", project_id=pid),
                 key=lambda b: (b["started_at"], b["id"]),
@@ -147,6 +154,18 @@ class Service(Execution):
             counts=counts(tx, bid),
             error_code=b["error_summary"],
         )
+        if "routing" in c:
+            result.update(
+                routing=c["routing"],
+                missing_ai_profile_ids=[
+                    mid
+                    for mid, m in c["models"].items()
+                    if m["secret_ref"]
+                    and not self.vault.owns(
+                        ("ai", self.workspace, mid), m["secret_ref"]
+                    )
+                ],
+            )
         result.update(export_state(tx, b))
         if b["status"] in {"WAITING_HUMAN", "DYNAMIC_TESTING"}:
             rows = tx.rows("test_cases", batch_id=bid, selected=True)
@@ -165,9 +184,18 @@ class Service(Execution):
 
     def read(self, op, resource, query):
         with self.store.transaction() as tx:
+            if op == 33:
+                return web.history(self, tx, query)
+            if op in (30, 34):
+                self.ordinary(resource)
+                self.project(tx, resource)
+                return (comparison.compare if op == 30 else comparison.history)(
+                    tx, resource, query
+                )
             if op == 1:
                 return self.projects(tx, query)
             if op == 3:
+                self.ordinary(resource)
                 return self.view_project(tx, resource)
             if op == 8:
                 return query.slice(
@@ -204,6 +232,7 @@ class Service(Execution):
             raise ValueError
 
     def prepare(self, tx, pid, key):
+        self.ordinary(pid)
         self.project(tx, pid)
         if replay := self.replay(tx, 15, pid, key, {}):
             return replay, None
@@ -211,7 +240,14 @@ class Service(Execution):
             all(b["status"] in FINAL for b in tx.rows("audit_batches", project_id=pid))
         )
         c, probes = self.current(tx, pid)
+        if (
+            pid == self.teaching_pid
+            and self.teaching_url
+            and self.teaching_url == c["base_url"]
+        ):
+            c["teaching_pages"] = True
         model = self.model(tx, c)
+        c["routing"], c["models"] = self.resolve(tx, pid, c, freeze=True)
         for auth in c["auth_profiles"]:
             conflict(
                 self.vault.compatible(
@@ -234,6 +270,17 @@ class Service(Execution):
         c, probes, model = inputs
         facts = self.inputs.read(c, probes)
         bid = uid()
+        with self.store.transaction(True) as tx:
+            replay, current = self.prepare(tx, pid, key)
+            if replay:
+                return replay
+            conflict(inputs == current)
+            b = self.create_batch(tx, pid, bid, c, probes, model, facts)
+            result = self.receipt(tx, 15, pid, key, {}, self.view_batch(tx, b), bid)
+        self.schedule(self.scan, bid)
+        return result
+
+    def create_batch(self, tx, pid, bid, c, probes, model, facts, extras=None):
         snapshot = dict(
             **c,
             target_base_url=c["base_url"],
@@ -242,41 +289,45 @@ class Service(Execution):
             model=model,
         )
         experiment = EXPERIMENT | {
+            "workflow_version": "v0.3-M1b-frozen",
+            "routing": c["routing"],
+            "node_models": {
+                n: pick(c["models"][m], "id provider_mode model_name fingerprint")
+                for n, m in c["routing"]["effective"].items()
+                if m
+            },
             "model_provider": c["ai_provider_mode"],
             "model_name": model.get("model_name"),
             "prompt_version": "s2.1" if model else None,
             "model_version": model.get("model_name"),
             "dataset_version": digest(facts["hashes"]),
         }
-        with self.store.transaction(True) as tx:
-            replay, current = self.prepare(tx, pid, key)
-            if replay:
-                return replay
-            conflict(inputs == current)
-            tx.insert(
-                "audit_batches",
-                id=bid,
-                project_id=pid,
-                version_ref=c["version_ref"],
-                status="STATIC_SCANNING",
-                version=1,
-                plan_revision=0,
-                report_revision=0,
-                strict_offline_snapshot=c["strict_offline"],
-                input_snapshot_json=snapshot,
-                build_manifest_json=manifest(facts),
-                experiment_snapshot_json=experiment,
-                delivery_reason_json=[],
-                stage_timings_json=TIMES,
-                langgraph_thread_id=bid,
-                started_at=now(),
-                cancel_requested=False,
-            )
-            b = self.batch(tx, bid)
-            event(tx, b, "stage", "静态核对")
-            result = self.receipt(tx, 15, pid, key, {}, self.view_batch(tx, b), bid)
-        self.schedule(self.scan, bid)
-        return result
+        experiment.update(extras or {})
+        tx.insert(
+            "audit_batches",
+            id=bid,
+            project_id=pid,
+            version_ref=c["version_ref"],
+            status="STATIC_SCANNING",
+            version=1,
+            plan_revision=0,
+            report_revision=0,
+            strict_offline_snapshot=c["strict_offline"],
+            input_snapshot_json=snapshot,
+            build_manifest_json=manifest(facts),
+            experiment_snapshot_json=experiment,
+            delivery_reason_json=[],
+            stage_timings_json=TIMES,
+            langgraph_thread_id=bid,
+            started_at=now(),
+            cancel_requested=False,
+        )
+        b = self.batch(tx, bid)
+        event(tx, b, "stage", "静态核对")
+        return b
+
+    def evaluate_web(self, request, key):
+        return web.start(self, request, key)
 
     def scan(self, bid):
         try:
@@ -292,10 +343,10 @@ class Service(Execution):
             if b["cancel_requested"] or b["status"] != "STATIC_SCANNING":
                 return
             c = b["input_snapshot_json"]
-        facts = self.inputs.read(c, c["probes"])
+        facts = self.input_source(c).read(c, c["probes"])
         conflict(facts["hashes"] == c["hashes"])
         findings, plan, index = reconcile(facts, c)
-        conflict(self.inputs.read(c, c["probes"])["hashes"] == c["hashes"])
+        conflict(self.input_source(c).read(c, c["probes"])["hashes"] == c["hashes"])
         timings = TIMES | {"static_ms": int((monotonic() - start) * 1000)}
         with self.store.transaction(True) as tx:
             b = self.batch(tx, bid)
@@ -308,11 +359,14 @@ class Service(Execution):
                 "stage_timings_json": timings,
             }
             b.update(fields)
-            if c["ai_provider_mode"] != "disabled":
-                fields.update(self.preview_fields(c, facts))
+            if c.get("models", c["ai_provider_mode"] != "disabled"):
+                fields.update(self.preview_fields(c, facts, bid))
                 stage = (
                     "AI_ANALYZING"
-                    if c["model"]["declared_strict_local"]
+                    if all(
+                        m["declared_strict_local"]
+                        for m in c.get("models", {"legacy": c["model"]}).values()
+                    )
                     else "WAITING_PRIVACY"
                 )
                 advance(tx, b, stage, **fields)
@@ -369,6 +423,7 @@ class Service(Execution):
             b = self.batch(tx, bid)
             if not b["cancel_requested"] and b["status"] == "REPORT_GENERATING":
                 self.publish(tx, b)
+        web.settle(self, bid)
 
     def cancel(self, bid, key, request):
         body = request.model_dump()
@@ -435,6 +490,8 @@ class Service(Execution):
                 error_summary="INPUT_OR_SCAN_FAILED" if status == "FAILED" else None,
             )
 
+        web.settle(self, bid)
+
     def interrupt_ai(self, tx, b):
         for consent in tx.rows("privacy_consents", batch_id=b["id"]):
             for row in tx.rows("ai_dispatches", consent_id=consent["id"]):
@@ -477,6 +534,7 @@ class Service(Execution):
                 advance(tx, b, stage, **fields)
 
     def recover(self):
+        web.recover(self)
         with self.store.transaction() as tx:
             batches = [
                 b

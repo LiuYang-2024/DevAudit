@@ -2,6 +2,7 @@
 
 import re
 
+from .manual import differences
 from .verdict import blocking, guard, response_for, verdict
 
 
@@ -270,13 +271,17 @@ def reconcile(data, config):
                 plan.append((check, op, role))
             if "write" in checks:
                 plan.append((f"{rid}:write:{op}", op, role))
+    if data.get("manual") is not None:
+        findings.extend(differences(data, config, reqs))
+    if config.get("teaching_pages"):
+        plan.append(("CP-09", "GET /reports", "normal_user"))
     return (
         findings,
         plan,
         {
             "requirements": list(reqs),
             "routes": ast,
-            "operations": list(index["contract"]),
+            "operations": list(index["contract"]) if declared.get("complete") else [],
         },
     )
 

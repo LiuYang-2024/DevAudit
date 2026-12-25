@@ -5,6 +5,7 @@ from urllib.parse import quote
 from devaudit.domain.safety import canonical, conflict, digest, require
 
 from .base import now, pick, uid
+from .regression import proposal, summary
 from .reports import Reports, advance
 from .schema import READ
 
@@ -22,7 +23,11 @@ def plan_digest(b, cases):
         b["input_snapshot_json"],
         "mode environment target_base_url allowed_methods auth_profiles strict_offline blocking_policy",
     )
-    return digest([policy, sorted(cases, key=lambda x: x["id"])])
+    value = [policy, sorted(cases, key=lambda x: x["id"])]
+    extension = (b["runtime_json"] or {}).get("fuzz_plan", {})
+    if extension.get("enabled"):
+        value.append(extension)
+    return digest(value)
 
 
 def render_path(case):
@@ -227,12 +232,16 @@ class Plans(Reports):
         return dict(
             batch_id=b["id"],
             **pick(b, "version plan_revision plan_digest"),
+            fuzz=summary(b, rows),
             cases=[view_case(row) | {"yaml_raw": row["yaml_raw"]} for row in rows],
             **export_state(tx, b),
         )
 
     def gate(self, bid, key, op, request):
         body = request.model_dump()
+        for name in ("fuzz_enabled", "confirm_fuzz"):
+            if not body.get(name):
+                body.pop(name, None)
         # Validation is repeated under BEGIN IMMEDIATE, after replay lookup.
         for write in (False, True):
             with self.store.transaction(write) as tx:
@@ -247,6 +256,7 @@ class Plans(Reports):
                 if op == 17:
                     self.consent(tx, b, request, write)
                 elif op == 26 and request.action == "static_only_report":
+                    require(not request.confirm_fuzz, "PLAN_MODIFIED", 409)
                     check_version(b, request)
                     if write:
                         approve(tx, b, request.action, [])
@@ -300,11 +310,11 @@ class Plans(Reports):
                 if case["role"] != "anonymous" and not auth_for(b, case["role"]):
                     fields["selected"] = False
                     fields["yaml_raw"] = canonical(view_case(case | fields))
+                case.update(fields)
                 if write:
                     tx.update(
                         "test_cases", {"id": case["id"], "batch_id": bid}, **fields
                     )
-                    case.update(fields)
                     if fields["param_state"] == "missing":
                         previous = tx.rows(
                             "execution_attempts", test_case_id=case["id"]
@@ -325,11 +335,16 @@ class Plans(Reports):
                                 exec_status="SKIPPED_MISSING_PARAM",
                                 finished_at=now(),
                             )
+            extension = proposal(b, cases, request.fuzz_enabled)
             if write:
+                b["runtime_json"] = (b["runtime_json"] or {}) | dict(
+                    fuzz_plan=extension
+                )
                 advance(
                     tx,
                     b,
                     "WAITING_HUMAN",
+                    runtime_json=b["runtime_json"],
                     plan_revision=b["plan_revision"] + 1,
                     plan_digest=plan_digest(b, cases),
                 )
@@ -349,6 +364,15 @@ class Plans(Reports):
             return
         check_version(b, request)
         selected = [c for c in cases if c["selected"]]
+        extension = (b["runtime_json"] or {}).get("fuzz_plan", {})
+        require(
+            request.confirm_fuzz == extension.get("enabled", False),
+            "PLAN_MODIFIED",
+            409,
+        )
+        if request.confirm_fuzz:
+            require(extension == proposal(b, cases, True), "PROJECT_POLICY_VIOLATION")
+            require(not any(risk(x) for x in selected), "PROJECT_POLICY_VIOLATION")
         check_policy(b, selected, request.confirm_mutating)
         missing = missing_roles(self, b, selected)
         require(
@@ -379,6 +403,25 @@ class Plans(Reports):
                 is_mutating=risk(case),
                 exec_status="PENDING",
             )
+        if request.confirm_fuzz:
+            runtime = b["runtime_json"]
+            runtime.setdefault("approved_plans", {})[aid] = extension
+            tx.update("audit_batches", {"id": bid}, runtime_json=runtime)
+            for sample in extension["samples"]:
+                cid = sample["case_id"]
+                tx.insert(
+                    "execution_attempts",
+                    id=uid(),
+                    batch_id=bid,
+                    test_case_id=cid,
+                    approval_id=aid,
+                    attempt_no=1 + len(tx.rows("execution_attempts", test_case_id=cid)),
+                    runner="schemathesis",
+                    role=sample["role"],
+                    is_mutating=False,
+                    exec_status="PENDING",
+                    assertion_details_json={"sample": sample},
+                )
         self.leave_human(tx, b, "DYNAMIC_TESTING", "dynamic")
 
     def suite(self, tx, b):

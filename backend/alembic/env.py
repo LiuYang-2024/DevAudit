@@ -17,8 +17,17 @@ with engine.connect() as conn:
     assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
     assert conn.exec_driver_sql("SELECT json_valid('{}')").scalar_one() == 1
     conn.commit()
+    conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+    conn.commit()
     context.configure(connection=conn, transactional_ddl=True)
     with context.begin_transaction():
         conn.exec_driver_sql("BEGIN IMMEDIATE")
         context.run_migrations()
+        if (
+            conn.exec_driver_sql("PRAGMA foreign_key_check").first()
+            or conn.exec_driver_sql("PRAGMA integrity_check").scalar() != "ok"
+        ):
+            raise RuntimeError("Migration integrity failure")
+    conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+    assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
 engine.dispose()

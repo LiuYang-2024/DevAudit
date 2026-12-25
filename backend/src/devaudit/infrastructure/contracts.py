@@ -72,6 +72,35 @@ def contract(raw, source, cleaner):
             )
         return {key: resolve(value, seen, depth + 1) for key, value in node.items()}
 
+    def pointer_for(pointer):
+        # Preserve the concrete declaration behind a local reference.
+        node = spec
+        path = "#"
+        for segment in pointer[2:].split("/"):
+            key = segment.replace("~1", "/").replace("~0", "~")
+            seen = set()
+            while isinstance(node, dict) and key not in node and "$ref" in node:
+                ref = node["$ref"]
+                if not isinstance(ref, str) or ref in seen or not ref.startswith("#/"):
+                    return None
+                seen.add(ref)
+                path = ref
+                node = spec
+                for part in ref[2:].split("/"):
+                    node = (
+                        node.get(part.replace("~1", "/").replace("~0", "~"))
+                        if isinstance(node, dict)
+                        else None
+                    )
+            if isinstance(node, list) and key.isdigit() and int(key) < len(node):
+                node = node[int(key)]
+            elif isinstance(node, dict) and key in node:
+                node = node[key]
+            else:
+                return None
+            path += "/" + segment
+        return path
+
     def normalized(item, key=""):
         if isinstance(item, list):
             values = [normalized(x) for x in item]
@@ -199,7 +228,75 @@ def contract(raw, source, cleaner):
                     }
                 )
             )
+            fields = {}
+
+            def extract(schema, pointer, group, parent=""):
+                if not isinstance(schema, dict):
+                    return
+                if "items" in schema:
+                    extract(schema["items"], pointer + "/items", group, parent)
+                props = schema.get("properties")
+                if not isinstance(props, dict):
+                    return
+                for key, prop in props.items():
+                    ptr = (
+                        pointer
+                        + "/properties/"
+                        + key.replace("~", "~0").replace("/", "~1")
+                    )
+                    fields.setdefault(group, {})[parent + key] = ptr
+                    extract(prop, ptr, group, parent + key + ".")
+
+            root = (
+                "#/paths/" + path.replace("~", "~0").replace("/", "~1") + "/" + method
+            )
+            for code, response in responses.items():
+                if isinstance(response, dict) and isinstance(
+                    response.get("content"), dict
+                ):
+                    media = response["content"].get("application/json")
+                    if isinstance(media, dict):
+                        extract(
+                            media.get("schema"),
+                            root
+                            + "/responses/"
+                            + code
+                            + "/content/application~1json/schema",
+                            "response:" + code,
+                        )
+            body = op.get("requestBody")
+            if isinstance(body, dict) and isinstance(body.get("content"), dict):
+                media = body["content"].get("application/json")
+                if isinstance(media, dict):
+                    extract(
+                        media.get("schema"),
+                        root + "/requestBody/content/application~1json/schema",
+                        "request:body",
+                    )
+            for origin, parameters in (
+                (root.rsplit("/", 1)[0], group.get("parameters", [])),
+                (root, op.get("parameters", [])),
+            ):
+                for pos, param in enumerate(parameters):
+                    if (
+                        isinstance(param, dict)
+                        and isinstance(param.get("name"), str)
+                        and param.get("in") in ("path", "query", "header", "cookie")
+                    ):
+                        fields.setdefault("request:" + param["in"], {})[
+                            param["name"]
+                        ] = origin + "/parameters/" + str(pos) + "/name"
+            fields["status"] = {code: root + "/responses/" + code for code in responses}
+            fields = {
+                direction: {
+                    name: actual
+                    for name, ptr in names.items()
+                    if (actual := pointer_for(ptr))
+                }
+                for direction, names in fields.items()
+            }
             index[operation] = {
+                "fields": fields,
                 "security": bool(security) and all(security),
                 "responses": sorted(responses),
                 "description": str(op.get("description", "")),
