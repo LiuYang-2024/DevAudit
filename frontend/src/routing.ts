@@ -39,6 +39,44 @@ export function fallbackEmbeddingRoutes(routing: Routing): Routes {
   return { ...routing.routes, embedding: null }
 }
 
+export function crossVerifyConflict(
+  config: Pick<Config, 'strict_offline' | 'cross_verify_config'>,
+  routing: Routing | undefined,
+  profiles: Profile[],
+): EmbeddingConflict | null {
+  if (!config.strict_offline) return null
+  const id = routing?.routes.cross_verify
+  if (!id) return null
+  const profile = profiles.find((m) => m.id === id)
+  if (!profile) return { profileId: id, label: id }
+  if (profile.provider_mode === 'disabled' || localModel(profile)) return null
+  return { profileId: id, label: profile.label || id }
+}
+
+export function fallbackCrossVerifyRoutes(routing: Routing): Routes {
+  return { ...routing.routes, cross_verify: null }
+}
+
+export function crossVerifyRoutePreview(
+  config: Pick<Config, 'ai_provider_mode' | 'ai_profile_id' | 'strict_offline' | 'cross_verify_config'>,
+  routing: Routing | undefined,
+  profiles: Profile[],
+) {
+  if (!config.ai_provider_mode || config.ai_provider_mode === 'disabled') {
+    return '纯规则模式（交叉验证不可用）'
+  }
+  const explicitId = routing?.routes.cross_verify
+  if (explicitId) {
+    const p = profiles.find((m) => m.id === explicitId)
+    if (!p) return '显式路由（不可用 · ' + explicitId + '）'
+    if (p.provider_mode === 'disabled') return '已显式跳过（' + p.label + ' · disabled）'
+    return (p.model_name || p.label) + '（显式路由 · ' + p.label + '）'
+  }
+  const main = profiles.find((m) => m.id === config.ai_profile_id)
+  if (main) return '继承主模型（' + (main.model_name || main.label) + '）'
+  return '继承主模型（待选择主模型）'
+}
+
 export interface RetrievalPreview {
   modeText: string
   externalNotice: string

@@ -52,13 +52,19 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
   const allow =
     preview && canAllow(preview, b) && !b.missing_ai_profile_ids?.length && !gate.invalid
   const hasCodeChunk = !!preview?.categories.includes('code_chunk')
+  const hasLinterSummary = !!preview?.categories.includes('linter_summary')
   const hasEmbeddingReceiver = !!preview?.receivers.some((r) => r.nodes?.includes('embedding'))
+  const hasCrossVerifyReceiver = !!preview?.receivers.some((r) => r.nodes?.includes('cross_verify'))
   const codeChunkItems =
     preview?.payload?.items.filter(
       (item) => item.category === 'code_chunk' || item.type === 'code_chunk',
     ).length ?? 0
   const formatCategory = (cat: string) =>
-    cat === 'code_chunk' ? 'code_chunk（脱敏代码分块）' : cat
+    cat === 'code_chunk'
+      ? 'code_chunk（脱敏代码分块）'
+      : cat === 'linter_summary'
+        ? 'linter_summary（脱敏分层摘要）'
+        : cat
   function decide() {
     if (!digest || !decision || blocked || (!allow && decision === 'allow_once')) return
     action.run(
@@ -123,7 +129,10 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
         <>
           <div className="paper stack">
             <div>
-              <h3>全部接收方与模型</h3>
+              <div className="between">
+                <h3>全部接收方与模型</h3>
+                <span className="badge">已预冻结，执行中不改包体</span>
+              </div>
               {preview.receivers.length ? (
                 preview.receivers.map((r, i) => (
                   <div key={i} className="row mt-2">
@@ -133,6 +142,9 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
                     <code>nodes · {r.nodes?.join('、') || '未披露'}</code>
                     {r.nodes?.includes('embedding') && (
                       <span className="badge review">embedding · 外部向量化</span>
+                    )}
+                    {r.nodes?.includes('cross_verify') && (
+                      <span className="badge review">cross_verify · 独立盲审复核</span>
                     )}
                     <code>ai_profile_id · {r.ai_profile_id || '未披露'}</code>
                   </div>
@@ -150,6 +162,9 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
                   {codeChunkItems > 0 ? '（本页 ' + codeChunkItems + ' 条）' : ''}
                 </span>
               )}
+              {hasLinterSummary && (
+                <span className="badge review">含 linter_summary 脱敏分层摘要</span>
+              )}
               <span className="badge">已过滤 {preview.filtered}</span>
             </div>
             {(hasCodeChunk || hasEmbeddingReceiver) && (
@@ -157,6 +172,11 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
                 {hasEmbeddingReceiver
                   ? '本次外发包含外部 embedding 向量化接收方，待向量化的脱敏代码分块（code_chunk）已完整纳入本次摘要；未获本次授权前外部出站为 0。'
                   : '本次外发包含脱敏代码分块（code_chunk），请逐项核对后再决定是否仅允许本批外发。'}
+              </Notice>
+            )}
+            {hasCrossVerifyReceiver && (
+              <Notice tone="review">
+                本次外发包含 cross_verify 多 Agent 独立复核节点，脱敏复核包已预冻结，执行中不改包体；未获本次授权前外部出站为 0。
               </Notice>
             )}
             <div>
@@ -197,8 +217,9 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
               ))}
             </div>
             <small>
-              选择「改用确定性检查」将保持零外部模型与零外部 embedding
-              出站，并完整保留纯本地词法/AST 检索与确定性关系图谱。
+              选择「改用确定性检查」将保持零外部模型与零外部 embedding 及交叉复核出站（外部出站 =
+              0），并完整保留纯本地词法/AST 检索、确定性关系图谱、目标分层检查与后续人工核准的
+              Playwright E2E。
             </small>
             <div className="between">
               <a className="btn" href={home}>

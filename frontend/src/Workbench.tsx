@@ -11,6 +11,7 @@ import {
   verdicts,
 } from './batchState.ts'
 import { Attempts, History, Pager, useSubmission, type Context } from './BatchUI.tsx'
+import { M3EvidenceBlocks } from './M3Evidence.tsx'
 import type { Evidence, Finding, Review, Verdict } from './types.ts'
 import { focusField, graphLink, Icon, Notice, Skeleton, useAction, useLoad } from './ui.tsx'
 
@@ -421,6 +422,7 @@ function EvidencePane({
           </div>
         </details>
       )}
+      <M3EvidenceBlocks batchId={b.batch_id} finding={f} />
       <div>
         <h3 className="mb-2">关联执行尝试</h3>
         <Attempts items={f.attempts_summary} />

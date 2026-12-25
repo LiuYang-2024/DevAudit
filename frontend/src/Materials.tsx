@@ -174,6 +174,26 @@ export function Materials(props: Inputs) {
         {path('contract_rules_path', '契约规范')}
         {path('arch_doc_path', '架构文档')}
         {path('test_records_path', '历史测试记录')}
+        {c.mode !== 'blackbox' && (
+          <div className="row items-end col-span-full">
+            <label className="grow">
+              目标项目分层契约（.importlinter，可选 · 只读 AST 解析）
+              <input
+                id="linter_config_path"
+                placeholder="./.importlinter"
+                value={c.linter_config_path ?? ''}
+                onChange={(e) => change({ linter_config_path: e.target.value })}
+              />
+            </label>
+            <button
+              type="button"
+              disabled={c.linter_config_path == null}
+              onClick={() => change({ linter_config_path: null })}
+            >
+              清空
+            </button>
+          </div>
+        )}
       </div>
       <label>
         额外排除项（每行一个）
@@ -248,6 +268,25 @@ export function Materials(props: Inputs) {
               {runtime.build_ref ?? '未取得'}
             </Notice>
           )}
+          <div className="row items-end">
+            <label className="grow">
+              前端 E2E 探测地址（可选，留空默认复用目标根地址 base_url）
+              <input
+                id="frontend_url"
+                placeholder="http://127.0.0.1:8000"
+                value={c.frontend_url ?? ''}
+                onChange={(e) => change({ frontend_url: e.target.value })}
+              />
+            </label>
+            <button
+              type="button"
+              disabled={c.frontend_url == null}
+              onClick={() => change({ frontend_url: null })}
+            >
+              清空
+            </button>
+          </div>
+          <small>严格沿用回环与 SSRF 拦截，仅在 P5 人工核准后执行。</small>
           <h3>允许方法 {c.environment === 'prod' ? '· 生产只读' : ''}</h3>
           <div className="row">
             {methods.map((m, i) => {

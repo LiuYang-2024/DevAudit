@@ -93,10 +93,21 @@ export function RoutingPanel({
           <tbody>
             {nodes.map((n) => {
               const id = saved?.effective[n]
+              const explicit = saved?.routes[n]
+              const explicitProfile = explicit ? get(explicit) : undefined
+              const cvEnabled = !!config.cross_verify_config?.enabled
               return (
                 <tr key={n}>
                   <td>
-                    <code>{n}</code>
+                    <div className="row">
+                      <code>{n}</code>
+                      {n === 'cross_verify' && (
+                        <span className={'badge ' + (cvEnabled ? 'pass' : 'review')}>M3 生效</span>
+                      )}
+                    </div>
+                    {n === 'cross_verify' && !cvEnabled && (
+                      <small>项目未开启交叉验证（步骤 3 可启用）</small>
+                    )}
                   </td>
                   <td>
                     <select
@@ -138,14 +149,16 @@ export function RoutingPanel({
                       ? '项目已关闭'
                       : !saved
                         ? '尚无快照'
-                        : id
-                          ? (saved.routes[n] ? '显式' : '继承') +
-                            ' · ' +
-                            (get(id)?.label ?? id) +
-                            ' (' +
-                            id +
-                            ')'
-                          : '未启用'}
+                        : explicitProfile?.provider_mode === 'disabled'
+                          ? '显式跳过（disabled）· ' + explicitProfile.label
+                          : id
+                            ? (explicit ? '显式' : '继承') +
+                              ' · ' +
+                              (get(id)?.label ?? id) +
+                              ' (' +
+                              id +
+                              ')'
+                            : '未启用'}
                   </td>
                   <td>
                     {(!off || (n === 'embedding' && !!config.retrieval_config?.code_rag_enabled)) &&

@@ -100,6 +100,7 @@ export async function submitGate(
       const plan = await api.plan(id, signal)
       if (
         !!plan.fuzz?.enabled !== !!body.confirm_fuzz ||
+        !!plan.e2e?.enabled !== !!body.confirm_e2e ||
         plan.batch_id !== id ||
         plan.version !== latest.version ||
         plan.plan_revision !== body.expected_plan_revision ||

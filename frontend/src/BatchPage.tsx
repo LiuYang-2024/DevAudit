@@ -222,6 +222,13 @@ export function BatchPage({
           <code>{batch.target_base_url ?? '未配置目标'}</code>
           <small>实际范围 · {batch.execution_scope ?? '待确定'}</small>
           <Consistency build={batch.build_consistency} contract={batch.contract_consistency} />
+          {batch.m3_config?.linter_enabled && <span className="badge">分层检查</span>}
+          {batch.m3_config?.e2e_enabled && (
+            <span className="badge">
+              Playwright E2E{batch.e2e_available === false ? ' · 未安装降级' : ''}
+            </span>
+          )}
+          {batch.m3_config?.cross_verify_enabled && <span className="badge">交叉复核</span>}
         </div>
         {work && (
           <div className="between">

@@ -71,7 +71,8 @@ export function Overview() {
             config.strict_offline &&
             (config.ai_provider_mode === 'byom_api' ||
               !!config.retrieval_config?.code_rag_enabled ||
-              !!routing?.routes.embedding)
+              !!routing?.routes.embedding ||
+              !!routing?.routes.cross_verify)
               ? await collect(api.profiles, authSignal)
               : []
           const model = models.find((m) => m.id === config.ai_profile_id)
@@ -82,9 +83,8 @@ export function Overview() {
               ? Object.values(routing.effective).some(
                   (id) => id && !models.some((m) => m.id === id && compatible(m, true)),
                 )
-              : !!(
-                  routing.routes.embedding &&
-                  !models.some((m) => m.id === routing.routes.embedding && compatible(m, true))
+              : [routing.routes.embedding, routing.routes.cross_verify].some(
+                  (id) => id && !models.some((m) => m.id === id && compatible(m, true)),
                 ))
           )
             throw new ApiError(400, {
