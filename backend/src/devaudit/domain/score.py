@@ -3,6 +3,9 @@
 import re
 from collections import defaultdict
 
+from .evidence import operation_ref
+from .verdict import MATCH
+
 
 def rate(n, d):
     return n / d if d else None
@@ -10,6 +13,18 @@ def rate(n, d):
 
 def located(prediction, standard):
     location = prediction.get("location_ref") or ""
+    payload = prediction.get("evidence_payload_json") or {}
+    if (
+        prediction.get("evidence_source") == "dynamic_httpx"
+        and payload.get("build_consistency") != MATCH
+    ):
+        role = payload.get("role")
+        return bool(
+            payload.get("build_consistency")
+            in {"unverifiable", "user_declared_only", "mismatch_detected"}
+            and role
+            and location == operation_ref(standard["operation"], role)
+        )
     if not standard.get("symbol"):
         return location == standard["location"]
     match = re.fullmatch(r"(.*):(\d+)-(\d+)", location)

@@ -1,7 +1,8 @@
-from collections import Counter
+from collections import Counter, defaultdict
 
+from devaudit.domain.evidence import primary_attempt, runtime_fields
 from devaudit.domain.safety import conflict, require
-from devaudit.domain.verdict import VERDICTS, delivery
+from devaudit.domain.verdict import MATCH, VERDICTS, delivery
 
 from .base import now, pick, uid
 from .projects import Projects
@@ -80,37 +81,101 @@ def attempts(tx, bid):
     )
 
 
+class EvidenceLinks:
+    def __init__(self, cases, records):
+        checkpoints = {c["id"]: c["source_ref"] for c in cases}
+        self.by_checkpoint = defaultdict(list)
+        for a in records:
+            self.by_checkpoint[checkpoints.get(a["test_case_id"])].append(a)
+
+    def linked(self, entry, payload):
+        return [
+            a
+            for a in self.by_checkpoint[entry["checkpoint_id"]]
+            if (not payload.get("attempt_id") or a["id"] == payload["attempt_id"])
+            and (
+                not payload.get("test_case_id")
+                or a["test_case_id"] == payload["test_case_id"]
+            )
+        ]
+
+    def project(self, entry, build, payload):
+        if entry["evidence_source"] != "dynamic_httpx" or build == MATCH:
+            return entry
+        primary = primary_attempt(self.linked(entry, payload), payload)
+        role = primary["role"] if primary else payload.get("role")
+        operation = payload.get("operation") or entry["checkpoint_id"].split(":", 2)[-1]
+        fields = runtime_fields(build, entry["evidence_scope"], operation, role)
+        if "code_location" in entry:
+            fields["code_location"] = None
+        return entry | fields
+
+
+def finding_views(tx, b, cases, records):
+    links = EvidenceLinks(cases, records)
+    build = b["build_manifest_json"]["build_consistency"]
+    return [
+        links.project(finding_view(f), build, f["evidence_payload_json"])
+        for f in tx.rows("findings", batch_id=b["id"])
+    ]
+
+
+def report_view(tx, report):
+    """Repair legacy attribution at read time, retaining this revision's facts."""
+    build = report["build_consistency"]
+    if build == MATCH:
+        return report
+    legacy = set()
+    for entry in report["entries"]:
+        if entry["evidence_source"] != "dynamic_httpx":
+            continue
+        # Already scoped snapshots are self-contained, even after a purge.
+        location = entry.get("location_ref") or ""
+        role = location.partition(" [role=")[2].removesuffix("]")
+        operation = entry["checkpoint_id"].split(":", 2)[-1]
+        fields = runtime_fields(build, entry["evidence_scope"], operation, role)
+        if entry.get("code_location") or entry | fields != entry:
+            legacy.add(entry["finding_id"])
+    if not legacy:
+        return report
+    bid = report["batch_id"]
+    ids = {a["attempt_id"] for a in report["case_attempts_summary"]}
+    links = EvidenceLinks(
+        tx.rows("test_cases", batch_id=bid),
+        [a for a in attempts(tx, bid) if a["id"] in ids],
+    )
+    payloads = {
+        f["id"]: f["evidence_payload_json"] for f in tx.rows("findings", batch_id=bid)
+    }
+    return report | {
+        "entries": [
+            links.project(entry, build, payloads.get(entry["finding_id"], {}))
+            if entry["finding_id"] in legacy
+            else entry
+            for entry in report["entries"]
+        ]
+    }
+
+
 class Reports(Projects):
     def detail(self, tx, fid):
         f, b = self.finding(tx, fid)
         payload = f["evidence_payload_json"]
-        cases = {
-            x["id"]
-            for x in tx.rows(
-                "test_cases", batch_id=b["id"], source_ref=f["checkpoint_id"]
-            )
-        }
-        linked = [
-            x
-            for x in attempts(tx, b["id"])
-            if (
-                x["id"] == payload["attempt_id"]
-                if payload.get("attempt_id")
-                else x["test_case_id"] == payload["test_case_id"]
-                if payload.get("test_case_id")
-                else x["test_case_id"] in cases
-            )
-        ]
+        links = EvidenceLinks(
+            tx.rows("test_cases", batch_id=b["id"]), attempts(tx, b["id"])
+        )
+        linked = links.linked(f, payload)
         exchange = None
-        if linked and not payload.get("purged"):
-            last = linked[-1]
+        primary = primary_attempt(linked, payload)
+        if primary and not payload.get("purged"):
             exchange = {
-                "attempt_id": last["id"],
-                "request": last["sanitized_request_json"],
-                "response": last["sanitized_response_json"],
-                "assertions": last["assertion_details_json"],
+                "attempt_id": primary["id"],
+                "role": primary["role"],
+                "request": primary["sanitized_request_json"],
+                "response": primary["sanitized_response_json"],
+                "assertions": primary["assertion_details_json"],
             }
-        return (
+        detail = (
             finding_view(f)
             | pick(payload, "requirement diff code_location")
             | {
@@ -120,6 +185,9 @@ class Reports(Projects):
                 "attempt_id": payload.get("attempt_id"),
             }
         )
+        return links.project(
+            detail, b["build_manifest_json"]["build_consistency"], payload
+        )
 
     def publish(self, tx, b):
         conflict(
@@ -128,7 +196,9 @@ class Reports(Projects):
         )
         bid = b["id"]
         rev = b["report_revision"] + 1
-        entries = list(map(finding_view, tx.rows("findings", batch_id=bid)))
+        records = attempts(tx, bid)
+        cases = tx.rows("test_cases", batch_id=bid)
+        entries = finding_views(tx, b, cases, records)
         history = [
             r
             for f in entries
@@ -143,9 +213,7 @@ class Reports(Projects):
             b["build_manifest_json"], "build_consistency contract_consistency"
         )
         dynamic = b["execution_scope"] == "dynamic"
-        records = attempts(tx, bid)
         last = {a["test_case_id"]: a["exec_status"] for a in records}
-        cases = tx.rows("test_cases", batch_id=bid)
         untested = [] if dynamic else ["仅静态核对，未验证运行行为"]
         untested.extend(
             x["id"] + " · " + last.get(x["id"], "未勾选")

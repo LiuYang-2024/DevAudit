@@ -1,3 +1,4 @@
+import html
 import io
 import json
 import zipfile
@@ -6,6 +7,7 @@ import pytest
 from conftest import key
 
 from devaudit.application.evaluation import lab_project
+from devaudit.application.plans import plan_digest
 from devaudit.bootstrap import service_for
 from devaudit.cli import SUITE
 from devaudit.domain.safety import canonical, digest
@@ -430,6 +432,11 @@ def test_ac20_crash_registered_before_or_after_send(env, sandbox, received):
     detail = c.get("findings/" + entry["finding_id"]).json()
     assert detail["attempts_summary"] == report["case_attempts_summary"]
     assert detail["attempts_summary"][0]["attempt_id"] == attempt["id"]
+    assert detail["exchange"]["attempt_id"] == attempt["id"]
+    assert detail["exchange"]["role"] == "admin"
+    with env.s.store.transaction() as tx:
+        payload = tx.get("findings", id=entry["finding_id"])["evidence_payload_json"]
+        assert payload["primary_attempt_id"] == payload["attempt_id"] == attempt["id"]
     assert (
         c.post(
             "findings/" + entry["finding_id"] + "/review",
@@ -621,6 +628,160 @@ def test_revision_download_isolation_and_escape(env):
     assert c.get(url + "/export?format=pdf").status_code == 400
 
 
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("normal, admin", [("a", "z"), ("z", "a")])
+@pytest.mark.parametrize(
+    "build",
+    ["verified_match", "user_declared_only", "unverifiable", "mismatch_detected"],
+)
+def test_dynamic_review_evidence(env, sandbox, build, custom, normal, admin):
+    url, bid = start(env, sandbox)
+    c = env.client
+    checkpoint = "REQ-003:access:GET /reports/export"
+    original = next(x for x in env.entries(bid) if x["checkpoint_id"] == checkpoint)
+    fid = original["finding_id"]
+    source = "api/report.py:24-25"
+    assert original["evidence_source"] == "deterministic_ast"
+    assert c.get("findings/" + fid).json()["code_location"] == source
+
+    # Reverse the case ID order and seal the corresponding plan before OP-25.
+    with env.s.store.transaction(True) as tx:
+        manifest = env.s.batch(tx, bid)["build_manifest_json"]
+        tx.update(
+            "audit_batches",
+            {"id": bid},
+            build_manifest_json=manifest | {"build_consistency": build},
+        )
+        for role, case_id in [
+            ("admin", admin),
+            ("normal_user", normal),
+            ("anonymous", "m"),
+        ]:
+            case = tx.get("test_cases", batch_id=bid, source_ref=checkpoint, role=role)
+            tx.update("test_cases", {"id": case["id"]}, id=case_id)
+        digest = plan_digest(env.s.batch(tx, bid), tx.rows("test_cases", batch_id=bid))
+        tx.update("audit_batches", {"id": bid}, plan_digest=digest)
+    body = edits(c.get(url + "/test-cases").json())
+    if custom:
+        row = next(x for x in body["cases"] if x["case_id"] == normal)
+        row.update(
+            custom_expected={"expected_statuses": [200]}, override_reason="观察现状"
+        )
+    plan = c.put(url + "/test-cases", json=body, headers=key()).json()
+    assert c.post(url + "/resume", json=resume(plan), headers=key()).status_code == 202
+    with env.s.store.transaction() as tx:
+        finding = tx.get("findings", id=fid)
+        attempt = tx.get("execution_attempts", test_case_id=normal)
+        payload = finding["evidence_payload_json"]
+        assert payload["primary_attempt_id"] == attempt["id"]
+        assert attempt["exec_status"] == (
+            "PASSED_CUSTOM" if custom else "ASSERTION_FAILED"
+        )
+
+    verified = build == "verified_match"
+    location = source if verified else "GET /reports/export [role=normal_user]"
+
+    def check(entry):
+        assert entry["verdict"] == "fail_confirmed"
+        assert entry["location_ref"] == location
+        assert entry["symbol_aligned"] is (True if verified else None)
+        if not verified:
+            assert (
+                build in entry["evidence_scope"] and "未核验" in entry["evidence_scope"]
+            )
+
+    check(finding)
+    assert payload.get("code_location") == (source if verified else None)
+    for legacy in [False, True]:
+        if legacy:
+            # Simulate an unmodified pre-fix database and its published revision.
+            with env.s.store.transaction(True) as tx:
+                old = dict(
+                    location_ref=source, symbol_aligned=True, evidence_scope="旧实跑"
+                )
+                tx.update(
+                    "findings",
+                    {"id": fid},
+                    **old,
+                    evidence_payload_json={
+                        "operation": "GET /reports/export",
+                        "check": "access",
+                        "code_location": source,
+                    },
+                )
+                snap = tx.get("report_snapshots", batch_id=bid, report_revision=1)
+                report = snap["report_json"]
+                next(x for x in report["entries"] if x["finding_id"] == fid).update(old)
+                tx.update("report_snapshots", {"id": snap["id"]}, report_json=report)
+        detail = c.get("findings/" + fid).json()
+        check(detail)
+        assert detail["code_location"] == (source if verified else None)
+        exchange = detail["exchange"]
+        assert (
+            exchange["attempt_id"] == attempt["id"]
+            and exchange["role"] == "normal_user"
+        )
+        assert exchange["response"]["status"] == 200
+        assert exchange["assertions"]["original_expected"] == {
+            "expected_statuses": [403]
+        }
+        assert exchange["assertions"]["original_passed"] is False
+        assert exchange["assertions"]["passed"] is custom
+        assert len(detail["attempts_summary"]) == 3
+        check(next(x for x in env.entries(bid) if x["finding_id"] == fid))
+        report = c.get(url + "/report").json()
+        check(next(x for x in report["entries"] if x["finding_id"] == fid))
+        for fmt in ["html", "md"]:
+            export = c.get(url + f"/report/export?format={fmt}&report_revision=1")
+            assert export.headers["x-report-revision"] == "1"
+            raw = (
+                html.unescape(export.text.split("<pre>")[1].split("</pre>")[0])
+                if fmt == "html"
+                else export.text.split("\n\n", 1)[1]
+            )
+            assert json.loads(raw) == report
+            assert (source in raw) is verified
+    with env.s.store.transaction() as tx:
+        assert tx.get("findings", id=fid)["location_ref"] == source
+        assert (
+            tx.get("report_snapshots", batch_id=bid)["report_json"]
+            == snap["report_json"]
+        )
+
+
+def test_unselected_role_does_not_show_another_roles_success(env, sandbox):
+    url, bid = start(env, sandbox)
+    c = env.client
+    plan = c.get(url + "/test-cases").json()
+    body = edits(plan)
+    for row, case in zip(body["cases"], plan["cases"]):
+        if case["path"] == "/reports/export" and case["role"] == "normal_user":
+            row["selected"] = False
+        if case["is_mutating"] and case["role"] == "admin":
+            row["selected"] = True
+    saved = c.put(url + "/test-cases", json=body, headers=key()).json()
+    assert (
+        c.post(
+            url + "/resume", json=resume(saved, confirm_mutating=True), headers=key()
+        ).status_code
+        == 202
+    )
+    entries = env.entries(bid)
+    issue = next(
+        x for x in entries if x["checkpoint_id"] == "REQ-003:access:GET /reports/export"
+    )
+    detail = c.get("findings/" + issue["finding_id"]).json()
+    assert detail["verdict"] == "insufficient_evidence"
+    assert detail["exchange"] is None and len(detail["attempts_summary"]) == 2
+    assert detail["location_ref"] == "GET /reports/export [role=normal_user]"
+    write = next(x for x in entries if ":write:" in x["checkpoint_id"])
+    detail = c.get("findings/" + write["finding_id"]).json()
+    with env.s.store.transaction() as tx:
+        payload = tx.get("findings", id=write["finding_id"])["evidence_payload_json"]
+        assert payload["primary_attempt_id"] == detail["exchange"]["attempt_id"]
+    assert detail["exchange"]["role"] == "admin" and detail["code_location"] is None
+
+
 def test_production_policy_server_rejects_confirmed_write(env, sandbox):
     bid = env.batch(
         env.project(
@@ -808,6 +969,11 @@ def test_cli_dynamic_regression(tmp_path, capsys, experiment):
         result["metrics"]["positive_pass_rate"] == 1 and result["metrics"]["fpr"] == 0
     )
     assert result["model_calls"] == (3 if experiment == "E1" else 0)
+    assert result["metrics"]["location_accuracy"] == 1
+    assert (
+        result["checkpoints"]["CP-02"]["location"]
+        == "GET /reports/export [role=normal_user]"
+    )
 
 
 def test_exported_suite_actual_loopback_execution(env, sandbox, tmp_path):

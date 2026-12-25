@@ -52,7 +52,10 @@ def trim_business(tx, batch):
             assertion_details_json=None,
         )
     for row in tx.rows("findings", batch_id=bid):
-        links = pick(row["evidence_payload_json"], "attempt_id test_case_id")
+        payload = row["evidence_payload_json"]
+        links = pick(payload, "attempt_id test_case_id")
+        if "primary_attempt_id" in payload:
+            links["primary_attempt_id"] = payload["primary_attempt_id"]
         tx.update(
             "findings",
             {"id": row["id"]},
