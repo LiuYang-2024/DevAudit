@@ -41,6 +41,7 @@ def dependencies(nodes):
 
 def parse_routes(files):
     functions = {}
+    classes = {}
     routers = {}
     parents = {}
     aliases = {}
@@ -64,6 +65,8 @@ def parse_routes(files):
             continue
         file = path.removesuffix(".py").replace("/", ".")
         for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                classes[file + "." + node.name] = (node, path)
             if isinstance(node, ast.ImportFrom):
                 prefix = file.split(".")[: -node.level] if node.level else []
                 module = ".".join(filter(None, [*prefix, node.module]))
@@ -184,6 +187,7 @@ def parse_routes(files):
                     deps.append(dep.rsplit(".", 1)[-1])
                     todo.extend(functions.get(dep, []))
             params = {}
+            parameters = {}
             args = node.args
             positional = args.posonlyargs + args.args
             defaults = [None] * (len(positional) - len(args.defaults)) + args.defaults
@@ -212,11 +216,62 @@ def parse_routes(files):
                             }:
                                 kind = tag
                 params[a.arg] = kind
+                if kind in ("query", "path", "header", "cookie"):
+                    alias = (
+                        option(default, "alias")
+                        if isinstance(default, ast.Call)
+                        else None
+                    )
+                    field = literal(
+                        alias, a.arg.replace("_", "-") if kind == "header" else a.arg
+                    )
+                    if field:
+                        parameters.setdefault("request:" + kind, {})[field] = dict(
+                            file=path, start=a.lineno, end=a.end_lineno
+                        )
             if key in routes:
                 uncertain.append(key)
                 routes[key]["ambiguous"] = True
                 continue
+            fields = {}
+
+            def expand(annotation, parent="", seen=()):
+                if isinstance(annotation, ast.Subscript):
+                    annotation = annotation.slice
+                name = qualified(file, annotation)
+                if name not in classes or name in seen or len(seen) > 12:
+                    return
+                cls, model_path = classes[name]
+                if any("alias_generator" in ast.unparse(member) for member in cls.body):
+                    return
+                for member in cls.body:
+                    if not isinstance(member, ast.AnnAssign) or not isinstance(
+                        member.target, ast.Name
+                    ):
+                        continue
+                    attr = member.target.id
+                    if isinstance(member.value, ast.Call) and not (
+                        isinstance(by_alias, ast.Constant) and by_alias.value is False
+                    ):
+                        alias = option(member.value, "serialization_alias") or option(
+                            member.value, "alias"
+                        )
+                        if alias:
+                            attr = literal(alias)
+                            if not attr:
+                                continue
+                    field = parent + attr
+                    fields[field] = dict(
+                        file=model_path, start=member.lineno, end=member.end_lineno
+                    )
+                    expand(member.annotation, field + ".", seen + (name,))
+
+            by_alias = option(dec, "response_model_by_alias")
+            if by_alias is None or isinstance(by_alias, ast.Constant):
+                expand(option(dec, "response_model") or node.returns)
             routes[key] = {
+                "request_fields": parameters,
+                "response_fields": fields,
                 "file": path,
                 "symbol": node.name,
                 "start": node.lineno,

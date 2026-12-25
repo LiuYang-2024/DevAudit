@@ -132,6 +132,7 @@ class Config(Input):
     blocking_policy: Policy = Policy()
     strong_build_check: bool = False
     source_dir: S | None = None
+    manual_api_doc_path: S | None = None
     requirements_path: S | None = None
     openapi_ref: S | None = None
     contract_rules_path: S | None = None
@@ -143,7 +144,9 @@ class Config(Input):
     sample_vars: dict[S, S] = {}
     scoped_samples: list[Sample] = []
     auth_profiles: list[Auth] = []
-    ai_provider_mode: Literal["disabled", "byom_api"] = "disabled"
+    ai_provider_mode: Literal[
+        "disabled", "byom_api", "local_cli_agent", "http_mcp_agent"
+    ] = "disabled"
     ai_profile_id: ID | None = None
 
     @model_validator(mode="after")
@@ -183,7 +186,8 @@ class Config(Input):
 
 class Profile(Input):
     label: S
-    provider_mode: Literal["disabled", "byom_api"]
+    provider_mode: Literal["disabled", "byom_api", "local_cli_agent", "http_mcp_agent"]
+    allowlist_id: ID | None = None
     preset_type: Literal["openai_compatible", "gemini", "ollama", "custom"] | None = (
         None
     )
@@ -196,6 +200,17 @@ class Profile(Input):
 
     @model_validator(mode="after")
     def valid(self):
+        if self.provider_mode.endswith("_agent"):
+            require(
+                self.allowlist_id and self.model_name and not self.declared_strict_local
+            )
+            require(not self.model_fields_set.intersection({"base_url", "preset_type"}))
+            require(
+                self.provider_mode != "local_cli_agent"
+                or "secret_ref" not in self.model_fields_set
+            )
+            return self
+        require(self.allowlist_id is None)
         if self.provider_mode == "disabled":
             require(not self.secret_ref and not self.declared_strict_local)
         else:
@@ -327,6 +342,7 @@ class Edit(Input):
 class SavePlan(Input):
     expected_plan_revision: PositiveInt
     cases: list[Edit]
+    fuzz_enabled: bool = False
     confirm_readonly_export: bool = False
 
 
@@ -334,6 +350,7 @@ class Resume(Cancel):
     action: Literal["run_dynamic", "static_only_report"]
     expected_plan_revision: PositiveInt | None = None
     plan_digest: Digest | None = None
+    confirm_fuzz: bool = False
     confirm_mutating: bool = False
 
     @model_validator(mode="after")
@@ -341,6 +358,58 @@ class Resume(Cancel):
         if self.action == "run_dynamic":
             require(self.expected_plan_revision and self.plan_digest)
         return self
+
+
+class Routes(Input):
+    embedding: ID | None
+    alignment: ID | None
+    test_gen: ID | None
+    cross_verify: ID | None
+
+
+class Routing(Input):
+    project_id: ID
+    expected_revision: Annotated[int, Field(ge=0)]
+    routes: Routes
+
+
+class Compare(Page):
+    base_batch_id: ID
+    target_batch_id: ID
+    base_revision: PositiveInt | None = None
+    target_revision: PositiveInt | None = None
+    kind: (
+        Literal[
+            "new_issue",
+            "fixed_verified",
+            "regressed",
+            "evidence_upgraded",
+            "untested_in_target",
+        ]
+        | None
+    ) = None
+
+
+Experiment = Literal["E0-static", "E0", "E1", "E1b"]
+
+
+class Evaluation(Input):
+    suite: Literal["demo-report-app"]
+    experiment: Experiment
+    ai_profile_id: ID | None = None
+    strict_offline: bool = False
+
+
+class History(Page):
+    experiment: Experiment | None = None
+    run_id: ID | None = None
+
+
+class AgentOutput(Input):
+    version: Literal["0.3"]
+    task_id: ID
+    node_type: Literal["alignment", "test_gen", "cross_verify"]
+    proposals: Annotated[list[Candidate], Field(max_length=32)]
 
 
 class Download(Input):

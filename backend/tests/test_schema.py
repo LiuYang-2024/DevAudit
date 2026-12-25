@@ -20,7 +20,7 @@ def test_migration(env):
                     "select name,sql from sqlite_master where type='index' and sql is not null"
                 )
             )
-            assert len(tables) == len(indexes) == 15
+            assert len(tables) == 16 and len(indexes) == 18
             assert "not_applicable" in tables["test_cases"]
             assert "resolve_unknown_outcome" in tables["human_reviews"]
             assert "attempt_id" in {

@@ -64,10 +64,13 @@ def demo(root):
 
 
 @contextmanager
-def lab(root):
+def lab(root, *, teaching_pages=False):
     with demo(root) as target:
+        target.app.state.teaching_pages = teaching_pages
+        target.app.state.pages = []
         mock = FastAPI()
         state = SimpleNamespace(
+            pages=target.app.state.pages,
             keys=target.keys,
             requests=target.requests,
             model_calls=[],

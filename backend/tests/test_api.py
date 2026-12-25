@@ -44,7 +44,7 @@ def test_gate_and_spa(env):
         c.get("/api/none", headers={"Accept": "text/html"}).json()["code"]
         == "NOT_FOUND"
     )
-    assert c.post("/api/v1/eval/runs", headers={"Origin": ORIGIN}).status_code == 404
+    assert c.post("/api/v1/eval/runs", headers={"Origin": ORIGIN}).status_code == 400
 
 
 @pytest.mark.parametrize(

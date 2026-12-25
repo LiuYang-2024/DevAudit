@@ -6,6 +6,7 @@ from .api.http import create_api
 from .application.batches import Service
 from .domain.safety import Sanitizer, digest
 from .infrastructure.db import Store, migrate
+from .infrastructure.lab import lab
 from .infrastructure.local import LocalInputs
 from .infrastructure.outbound import OpenAICompatAdapter
 from .infrastructure.vault import Vault
@@ -21,7 +22,7 @@ def service_for(root, database, schedule, threshold=2, *, initialize=True):
         database.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         migrate(database)
         database.chmod(0o600)
-    return Service(
+    service = Service(
         digest(str(root)),
         Store(database, cleaner),
         inputs,
@@ -32,6 +33,11 @@ def service_for(root, database, schedule, threshold=2, *, initialize=True):
         Workflow(database.with_name(database.name + ".checkpoints.sqlite")),
         threshold,
     )
+
+    suite = Path(__file__).resolve().parents[3] / "fixtures" / "demo-report-app"
+    service.suite_inputs = LocalInputs(suite, cleaner)
+    service.open_lab = lambda extended: lab(suite, teaching_pages=extended)
+    return service
 
 
 def create_app(root, database, port, token, code, threshold=2):
@@ -45,5 +51,7 @@ def create_app(root, database, port, token, code, threshold=2):
             yield
         finally:
             pool.shutdown(wait=True)
+            for manager, _ in list(service.labs.values()):
+                manager.__exit__(None, None, None)
 
     return create_api(service, port, token, code, lifespan)

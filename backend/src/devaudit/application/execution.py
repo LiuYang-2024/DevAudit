@@ -10,6 +10,7 @@ from devaudit.domain.verdict import MATCH, blocking
 from .base import now, uid
 from .models import Models
 from .plans import auth_for, check_policy, missing_roles, plan_digest, render_path
+from .regression import LIMIT, proposal
 from .reports import advance, event
 
 
@@ -34,7 +35,57 @@ def dynamic_evidence(b, case, attempt, scope, payload):
 
 def reconcile_dynamic(tx, b, cases, attempts):
     """Combine original expectations across the role matrix, preserving static context."""
-    last = {a["test_case_id"]: a for a in attempts}
+    last = {a["test_case_id"]: a for a in attempts if a["runner"] == "httpx"}
+    boundary = [
+        a
+        for a in attempts
+        if a["runner"] == "schemathesis"
+        and a["exec_status"] in ("ASSERTION_FAILED", "PASSED")
+        and (a["assertion_details_json"] or {}).get("engine") == "schemathesis"
+    ]
+    if b["input_snapshot_json"].get("teaching_pages") and boundary:
+        failures = [
+            a
+            for a in boundary
+            if a["actual_status"] == 500
+            and a["assertion_details_json"]["sample"]["page"] in (0, -1)
+        ]
+        passed = len(boundary) == 3 and all(
+            a["exec_status"] == "PASSED" for a in boundary
+        )
+        primary = (failures or boundary)[0]
+        case = next(x for x in cases if x["id"] == primary["test_case_id"])
+        tx.insert(
+            "findings",
+            id=uid(),
+            batch_id=b["id"],
+            checkpoint_id="CP-09",
+            req_id="REQ-002",
+            title="分页输入校验",
+            category="impl_defect" if failures else "unverified",
+            severity="High" if failures else "Info",
+            is_blocking=bool(failures),
+            verdict="fail_confirmed"
+            if failures
+            else "pass"
+            if passed
+            else "insufficient_evidence",
+            evidence_source="dynamic_httpx",
+            **dynamic_evidence(
+                b,
+                case,
+                primary,
+                "已批准教学分页契约",
+                dict(
+                    check="pagination", runner="schemathesis", test_case_id=case["id"]
+                ),
+            ),
+            path_valid=True,
+            evidence_support="supported_by_fact",
+            evidence_verified=bool(failures or passed),
+            next_action="核对分页输入校验",
+            created_at=now(),
+        )
     groups = defaultdict(list)
     for case in cases:
         groups[case["source_ref"]].append(case)
@@ -230,10 +281,28 @@ class Execution(Models):
         records = [
             r for r in tx.rows("execution_attempts", batch_id=bid) if r["approval_id"]
         ]
+        regular = [r for r in records if r["runner"] == "httpx"]
+        extra = [r for r in records if r["runner"] == "schemathesis"]
         conflict(
-            len(records) == len(selected)
-            and {r["test_case_id"] for r in records} == selected.keys()
+            len(records) == len(regular) + len(extra)
+            and len(regular) == len(selected)
+            and {r["test_case_id"] for r in regular} == selected.keys()
         )
+        runtime = b["runtime_json"] or {}
+        if extra or runtime.get("fuzz_plan", {}).get("enabled"):
+            plan = proposal(b, cases, True)
+            conflict(
+                len(records) <= LIMIT
+                and runtime["approved_plans"][a["id"]] == runtime["fuzz_plan"] == plan
+            )
+            conflict(
+                [r["test_case_id"] for r in extra]
+                == [s["case_id"] for s in plan["samples"]]
+            )
+            for row, sample in zip(extra, plan["samples"]):
+                if row["exec_status"] == "PENDING":
+                    conflict(row["assertion_details_json"] == dict(sample=sample))
+                conflict(not row["is_mutating"] and row["role"] == sample["role"])
         for row in records:
             case = selected[row["test_case_id"]]
             conflict(
@@ -293,6 +362,12 @@ class Execution(Models):
             if not row:
                 return
             case = tx.get("test_cases", batch_id=bid, id=row["test_case_id"])
+            if row["runner"] == "schemathesis":
+                self.validate_approval(tx, b)
+                if b["input_snapshot_json"].get("teaching_pages"):
+                    conflict(
+                        self.teaching_url == b["input_snapshot_json"]["target_base_url"]
+                    )
             if missing_roles(self, b, [case]):
                 return
             tx.update(
@@ -318,10 +393,28 @@ class Execution(Models):
                     if auth
                     else None
                 )
+                extra = row["runner"] == "schemathesis"
+                if extra:
+                    sample = row["assertion_details_json"]["sample"]
+                    case = case | dict(
+                        original_expected_json={"expected_statuses": sample["expected"]}
+                    )
+                    if sample["page"] is not None:
+                        path += "?page=" + str(sample["page"])
                 response = await self.transport.target(
                     b["input_snapshot_json"]["target_base_url"], case, path, auth, key
                 )
                 result = verdict_for(case, *response)
+                if extra:
+                    actual = self.transport.contract_status(
+                        case["method"], path, response[0], sample["expected"]
+                    )
+                    conflict(
+                        actual == result["assertion_details_json"]["original_passed"]
+                    )
+                    result["assertion_details_json"].update(
+                        sample=sample, engine="schemathesis"
+                    )
             except Exception:
                 result = dict(
                     exec_status="UNKNOWN_OUTCOME"
@@ -330,7 +423,9 @@ class Execution(Models):
                     error_code="NETWORK_ERROR",
                 )
             result.update(
-                sanitized_request_json=dict(method=case["method"], path=path),
+                sanitized_request_json=dict(
+                    method=case["method"], path=path.partition("?")[0]
+                ),
                 duration_ms=int((monotonic() - start) * 1000),
             )
             self.save_result(bid, row, result)

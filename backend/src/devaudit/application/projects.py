@@ -1,12 +1,12 @@
 from time import monotonic
 
-from devaudit.domain.safety import conflict, require
+from devaudit.domain.safety import conflict, digest, require
 
 from .base import Context, now, pick, uid
 from .schema import FINAL, Profile
 
 PROJECT = "name mode environment strict_offline strong_build_check description"
-INPUT = "version_ref source_dir requirements_path openapi_ref contract_rules_path arch_doc_path test_records_path base_url ai_profile_id confirm_remote confirm_prod"
+INPUT = "manual_api_doc_path version_ref source_dir requirements_path openapi_ref contract_rules_path arch_doc_path test_records_path base_url ai_profile_id confirm_remote confirm_prod"
 ARRAYS = [
     "exclude_globs",
     "allowed_methods",
@@ -14,7 +14,7 @@ ARRAYS = [
     "scoped_samples",
     "auth_profiles",
 ]
-PROFILE = "label provider_mode preset_type base_url model_name declared_strict_local secret_ref timeout_sec is_default"
+PROFILE = "allowlist_id label provider_mode preset_type base_url model_name declared_strict_local secret_ref timeout_sec is_default"
 
 
 def column(name):
@@ -39,14 +39,106 @@ def profile_view(row):
     )
 
 
+NODES = ("embedding", "alignment", "test_gen", "cross_verify")
+
+
+def referenced(b, mid):
+    c = b["input_snapshot_json"]
+    return b["status"] not in FINAL and (
+        c.get("ai_profile_id") == mid
+        or mid in c.get("models", {})
+        or mid in c.get("routing", {}).get("routes", {}).values()
+    )
+
+
 class Projects(Context):
+    @property
+    def eval_pid(self):
+        return "suite_" + digest(self.workspace)[:32]
+
+    def ordinary(self, pid):
+        require(pid != self.eval_pid, "NOT_FOUND", 404)
+
+    def resolve(self, tx, pid, c, override=None, freeze=False):
+        group = tx.rows("ai_routing", workspace_id=self.workspace, project_id=pid)
+        conflict(
+            not group or (len(group) == 4 and len({r["revision"] for r in group}) == 1)
+        )
+        revision = group[0]["revision"] if group else 0
+        routes = dict.fromkeys(NODES)
+        routes.update({r["node_type"]: r["ai_profile_id"] for r in group})
+        routes = override or routes
+        effective = dict.fromkeys(NODES)
+        models = {}
+        for node in NODES:
+            mid = routes[node] or c["ai_profile_id"]
+            if not mid:
+                continue
+            m = self.profile(tx, mid)
+            if m["provider_mode"] == "disabled":
+                continue
+            require(
+                not c["strict_offline"] or m["declared_strict_local"],
+                "STRICT_OFFLINE_CONFLICT",
+            )
+            if freeze or override:
+                stamp = self.transport.validate(m, c["strict_offline"])
+                if stamp:
+                    m["fingerprint"] = stamp
+            if (
+                c["ai_profile_id"]
+                and node != "embedding"
+                and (node == "alignment" or group or override)
+            ):
+                effective[node] = mid
+                if m["secret_ref"]:
+                    conflict(
+                        self.vault.compatible(
+                            ("ai", self.workspace, mid), m["secret_ref"]
+                        )
+                    )
+                models[mid] = m
+        return dict(
+            revision=revision,
+            routes=routes,
+            effective=effective,
+            active_nodes=[n for n in NODES if effective[n]],
+        ), models
+
+    def route(self, request):
+        pid = request.project_id
+        self.ordinary(pid)
+        with self.store.transaction(True) as tx:
+            c, _ = self.current(tx, pid)
+            current, _ = self.resolve(tx, pid, c)
+            routes = request.routes.model_dump()
+            if routes == current["routes"] and current["revision"]:
+                return current
+            conflict(request.expected_revision == current["revision"])
+            self.resolve(tx, pid, c, routes)
+            tx.delete("ai_routing", workspace_id=self.workspace, project_id=pid)
+            stamp = now()
+            for node, mid in routes.items():
+                tx.insert(
+                    "ai_routing",
+                    workspace_id=self.workspace,
+                    project_id=pid,
+                    node_type=node,
+                    ai_profile_id=mid,
+                    revision=current["revision"] + 1,
+                    updated_at=stamp,
+                )
+            return self.resolve(tx, pid, c)[0]
+
     def current(self, tx, pid):
         project = self.project(tx, pid)
         inputs = tx.get("project_inputs", workspace_id=self.workspace, project_id=pid)
         c = pick(project, PROJECT) | pick(inputs, INPUT)
         c.update(
             blocking_policy=project["blocking_policy_json"],
-            ai_provider_mode="byom_api" if c["ai_profile_id"] else "disabled",
+            ai_provider_mode=self.profile(tx, c["ai_profile_id"])["provider_mode"]
+            if c["ai_profile_id"]
+            else "disabled",
         )
         c.update({k: inputs[column(k)] for k in ARRAYS})
         return c, inputs["probe_json"] or {}
@@ -60,13 +152,18 @@ class Projects(Context):
         warnings = []
         if not c["requirements_path"]:
             warnings.append("缺需求")
-        return {"project_id": pid, "config": c, "warnings": warnings}
+        return {
+            "project_id": pid,
+            "config": c,
+            "warnings": warnings,
+            "routing": self.resolve(tx, pid, c)[0],
+        }
 
     def model(self, tx, c):
         if not c["ai_profile_id"]:
             return {}
         row = self.profile(tx, c["ai_profile_id"])
-        require(row["provider_mode"] == "byom_api")
+        require(row["provider_mode"] == c["ai_provider_mode"] != "disabled")
         require(
             not c["strict_offline"] or row["declared_strict_local"],
             "STRICT_OFFLINE_CONFLICT",
@@ -77,6 +174,10 @@ class Projects(Context):
         return row
 
     def save(self, body, key, pid=None):
+        self.ordinary(pid)
+        require(
+            not self.strict_policy or body["strict_offline"], "STRICT_OFFLINE_CONFLICT"
+        )
         if not pid:
             with self.store.transaction() as tx:
                 if replay := self.replay(tx, 2, self.workspace, key, body):
@@ -142,6 +243,7 @@ class Projects(Context):
             )
 
     def probe(self, pid, source):
+        self.ordinary(pid)
         start = monotonic()
         with self.store.transaction() as tx:
             c, _ = self.current(tx, pid)
@@ -176,6 +278,7 @@ class Projects(Context):
                     ref = target_ref(batch["input_snapshot_json"], request.role)
                     conflict(ref and ref.startswith("session:"))
                 else:
+                    self.ordinary(pid)
                     config, _ = self.current(tx, pid)
                     if ref:
                         conflict(target_ref(config, request.role) == ref)
@@ -197,13 +300,28 @@ class Projects(Context):
                 if replay := self.replay(tx, 9, self.workspace, key, body):
                     return replay
                 mid = uid()
-                merged = body
+                merged = body.copy()
             else:
                 require(body and set(body) <= set(PROFILE.split()))
                 old = self.profile(tx, mid)
                 old_ref = old["secret_ref"]
                 merged = pick(old, PROFILE) | body
-                if any(
+                if (
+                    old["provider_mode"] != merged["provider_mode"]
+                    or old["allowlist_id"] != merged["allowlist_id"]
+                ):
+                    merged = (
+                        pick(old, "label is_default timeout_sec provider_mode") | body
+                    )
+                    require(not old_ref or old_ref != body.get("secret_ref"))
+                elif old["provider_mode"].endswith("_agent"):
+                    require(not {"base_url", "preset_type"}.intersection(body))
+                    for field in ("base_url", "preset_type"):
+                        merged.pop(field)
+                    if old["provider_mode"] == "local_cli_agent":
+                        require("secret_ref" not in body)
+                        merged.pop("secret_ref")
+                elif any(
                     old[k] != merged[k]
                     for k in ("base_url", "provider_mode", "preset_type")
                 ):
@@ -213,18 +331,38 @@ class Projects(Context):
                 for p in tx.rows(
                     "project_inputs", workspace_id=self.workspace, ai_profile_id=mid
                 ):
-                    conflict(merged["provider_mode"] == "byom_api")
+                    conflict(merged["provider_mode"] != "disabled")
                     require(
                         not self.project(tx, p["project_id"])["strict_offline"]
-                        or merged["declared_strict_local"],
+                        or merged.get("declared_strict_local"),
                         "STRICT_OFFLINE_CONFLICT",
                     )
             data = Profile.model_validate(merged).model_dump()
+            if data["provider_mode"].endswith("_agent"):
+                policy = self.transport.managed(data, self.strict_policy)["policy"]
+                data.update(preset_type="custom", base_url=policy.get("base_url"))
+                if not new and old_ref and old["base_url"] != data["base_url"]:
+                    require(data["secret_ref"] != old_ref)
+            if not new:
+                for binding in tx.rows(
+                    "ai_routing", workspace_id=self.workspace, ai_profile_id=mid
+                ):
+                    require(
+                        data["provider_mode"] == "disabled"
+                        or data["declared_strict_local"]
+                        or not self.project(tx, binding["project_id"])[
+                            "strict_offline"
+                        ],
+                        "STRICT_OFFLINE_CONFLICT",
+                    )
+                if pick(old, PROFILE) == data:
+                    return profile_view(old)
             if data["provider_mode"] == "byom_api":
                 self.transport.validate(data, False)
             if not new and any(
                 old[k] != data[k]
                 for k in (
+                    "allowlist_id",
                     "model_name",
                     "base_url",
                     "provider_mode",
@@ -240,8 +378,7 @@ class Projects(Context):
                 for p in tx.rows("projects", workspace_id=self.workspace):
                     conflict(
                         not any(
-                            b["status"] not in FINAL
-                            and b["input_snapshot_json"].get("ai_profile_id") == mid
+                            referenced(b, mid)
                             for b in tx.rows("audit_batches", project_id=p["id"])
                         )
                     )
@@ -283,10 +420,12 @@ class Projects(Context):
             )
             for p in tx.rows("projects", workspace_id=self.workspace):
                 for batch in tx.rows("audit_batches", project_id=p["id"]):
-                    conflict(
-                        batch["status"] in FINAL
-                        or batch["input_snapshot_json"].get("ai_profile_id") != mid
-                    )
+                    conflict(not referenced(batch, mid))
+            conflict(
+                not tx.rows(
+                    "ai_routing", workspace_id=self.workspace, ai_profile_id=mid
+                )
+            )
             tx.delete("ai_profiles", id=mid)
             self.vault.remove(row["secret_ref"])
         return {"deleted": True}
