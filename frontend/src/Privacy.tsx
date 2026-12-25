@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { api, ApiError } from './api.ts'
 import { activeChoice, canAllow, canDecide, saveFile, type Choice } from './batchState.ts'
 import { Pager, useGate, useSubmission, type Context } from './BatchUI.tsx'
@@ -35,9 +35,12 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
   )
   const preview = data.data?.key === key ? data.data.preview : undefined
   const digest = preview?.payload_digest
+  const previous = useRef<string>(undefined)
   const decision = activeChoice(choice, digest, epoch)
   useEffect(() => {
-    if (choice && digest && choice.digest !== digest) {
+    const changed = digest && previous.current && previous.current !== digest
+    if (digest) previous.current = digest
+    if (changed || (choice && digest && choice.digest !== digest)) {
       choose(undefined)
       gate.reset()
       setMessage('待发摘要已变化，已清除选择。请从第一页重新核对。')
@@ -46,7 +49,8 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
   }, [digest, choice])
   const busy = locked || !!action.busy || data.loading || !!data.error
   const blocked = busy || !canDecide(b)
-  const allow = preview && canAllow(preview)
+  const allow =
+    preview && canAllow(preview, b) && !b.missing_ai_profile_ids?.length && !gate.invalid
   function decide() {
     if (!digest || !decision || blocked || (!allow && decision === 'allow_once')) return
     action.run(
@@ -117,7 +121,9 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
                   <div key={i} className="row mt-2">
                     <Icon name="dns" />
                     <code>{r.host}</code>
-                    <span className="badge">{r.model}</span>
+                    <span className="badge">{r.model || '模型缺失'}</span>
+                    <code>nodes · {r.nodes?.join('、') || '未披露'}</code>
+                    <code>ai_profile_id · {r.ai_profile_id || '未披露'}</code>
                   </div>
                 ))
               ) : (
@@ -133,6 +139,13 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
               待发摘要 <code>{digest}</code>
             </div>
           </div>
+          {!allow && (
+            <Notice tone="missing">
+              {b.missing_ai_profile_ids?.length
+                ? '请逐个补填缺失的模型凭证。'
+                : '接收方、节点、绑定或预览不完整，暂不能允许外发。'}
+            </Notice>
+          )}
           <h2>实际脱敏请求</h2>
           {preview.payload?.items.length ? (
             preview.payload.items.map((item, i) => (

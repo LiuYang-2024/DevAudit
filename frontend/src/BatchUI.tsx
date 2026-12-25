@@ -66,6 +66,7 @@ export function useGate(batch: BatchDetail, retained?: Intent) {
     reset: () => intent.reset(),
     dialog: binding && (
       <SecretDialog
+        key={binding.scope === 'ai' ? binding.ai_profile_id : binding.batch_id}
         binding={binding}
         close={() => finish(false)}
         done={() => finish(true)}
@@ -144,12 +145,28 @@ export function Pager({
 }
 export function Attempts({ items }: { items: Attempt[] }) {
   if (!items.length) return <p>暂无执行尝试。</p>
+  const extra = items.filter((a) => a.runner === 'schemathesis')
+  return (
+    <>
+      {!!(items.length - extra.length) && (
+        <AttemptTable items={items.filter((a) => a.runner !== 'schemathesis')} />
+      )}
+      {!!extra.length && (
+        <>
+          <h3 className="my-2">只读边界 · Schemathesis（独立结果）</h3>
+          <AttemptTable items={extra} />
+        </>
+      )}
+    </>
+  )
+}
+function AttemptTable({ items }: { items: Attempt[] }) {
   return (
     <div className="tablewrap">
       <table className="compact">
         <thead>
           <tr>
-            {['用例 / 尝试', '角色', '结果', 'HTTP', '耗时', '错误码'].map((t) => (
+            {['用例 / 尝试', 'Runner', '角色', '结果', 'HTTP', '耗时', '错误码'].map((t) => (
               <th key={t}>{t}</th>
             ))}
           </tr>
@@ -163,6 +180,9 @@ export function Attempts({ items }: { items: Attempt[] }) {
                 </code>
                 <br />
                 {a.attempt_id ?? '无尝试 ID'}
+              </td>
+              <td>
+                <code>{a.runner ?? 'httpx'}</code>
               </td>
               <td>
                 {a.role} · {a.is_mutating ? '写' : '只读'}

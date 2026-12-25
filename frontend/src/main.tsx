@@ -8,7 +8,9 @@ import '@fontsource/source-code-pro/latin-500.css'
 import 'material-symbols/outlined.css'
 import './styles.css'
 import './batch.css'
-import { authSignal } from './api.ts'
+import { QuickSearch } from './QuickSearch.tsx'
+import { Evaluation } from './Evaluation.tsx'
+import { authSignal, workspaceChanged } from './api.ts'
 import { Icon, batchLink, settings } from './ui.tsx'
 import { Overview } from './Overview.tsx'
 import { ProjectEditor } from './ProjectEditor.tsx'
@@ -28,31 +30,36 @@ function subscribe(handler: () => void) {
 }
 function App() {
   const [route, setRoute] = useState(location.hash)
+  const [jump, setJump] = useState(0)
   const stopped = useSyncExternalStore(subscribe, () => authSignal.aborted)
   const match = route.match(
-    /^#\/projects\/([\w-]+)\/batches\/([\w-]+)\/(workbench|privacy|plan|report)$/,
+    /^#\/projects\/([\w-]+)\/batches\/([\w-]+)\/(workbench|privacy|plan|report)(?:\/findings\/([\w-]+)(?:\/([1-9]\d*))?)?$/,
   )
   const edit = route.match(/^#\/projects\/([\w-]+)\/settings$/)?.[1]
   const p = match?.[1],
     b = match?.[2],
     tab = match?.[3] as Section | undefined
-  const models = route === '#/models',
+  const modelProject = route.match(/^#\/models\/([\w-]+)$/)?.[1]
+  const evaluation = route === '#/evaluation'
+  const models = route === '#/models' || !!modelProject,
     create = route === '#/projects/new'
   const title = stopped
     ? '需要重新认证'
-    : models
-      ? '模型 API'
-      : edit
-        ? '项目设置'
-        : create
-          ? '新建项目'
-          : tab
-            ? sections[tab]
-            : '项目总览'
+    : evaluation
+      ? '评估中心'
+      : models
+        ? '模型 API'
+        : edit
+          ? '项目设置'
+          : create
+            ? '新建项目'
+            : tab
+              ? sections[tab]
+              : '项目总览'
   useEffect(() => {
     const change = () => {
       setRoute(location.hash)
-      window.scrollTo(0, 0)
+      if (!location.hash.startsWith('#/models/')) window.scrollTo(0, 0)
     }
     window.addEventListener('hashchange', change)
     return () => window.removeEventListener('hashchange', change)
@@ -60,6 +67,29 @@ function App() {
   useEffect(() => {
     document.title = 'DevAudit · ' + title
   }, [title])
+  useEffect(() => {
+    if (!jump && !modelProject) return
+    const focus = () => {
+      const title = document.querySelector<HTMLElement>(
+        modelProject
+          ? '#routing-title'
+          : match?.[4]
+            ? '.detail h2, .detail [role=alert]'
+            : 'main h1,main h2,main [role=alert]',
+      )
+      if (!title) return false
+      title.tabIndex = -1
+      title.focus()
+      title.scrollIntoView({ block: 'nearest' })
+      return true
+    }
+    if (focus()) return
+    const observer = new MutationObserver(() => {
+      if (focus()) observer.disconnect()
+    })
+    observer.observe(document.body, { childList: true, subtree: true })
+    return () => observer.disconnect()
+  }, [jump, route])
   if (stopped)
     return (
       <main className="max-w-xl mx-auto mt-20 panel stack">
@@ -96,7 +126,7 @@ function App() {
         <a href="#/" aria-label="DevAudit 首页" className="brand">
           DA
         </a>
-        {nav('folder_open', '项目总览', '#/', !models && !tab)}
+        {nav('folder_open', '项目总览', '#/', !models && !tab && !evaluation)}
         {(['workbench', 'plan', 'report'] as const).map((t, i) => (
           <div key={t}>
             {nav(
@@ -107,6 +137,7 @@ function App() {
             )}
           </div>
         ))}
+        {nav('science', '评估中心', '#/evaluation', evaluation)}
         <div className="mt-auto">{nav('tune', '模型 API', '#/models', models)}</div>
       </aside>
       <div className="ml-14">
@@ -120,18 +151,34 @@ function App() {
             {p && b && <a href={batchLink(p, b)}>批次 {b}</a>}
             {title !== '项目总览' && <strong>{title}</strong>}
           </nav>
+          <QuickSearch
+            key={route}
+            navigate={(href) => {
+              location.hash = href
+              setRoute(href)
+              setJump((n) => n + 1)
+            }}
+          />
           <span className="admin">
             <Icon name="admin_panel_settings" />
             本机管理员
           </span>
         </header>
-        <main key={route} className={tab ? 'batch' : 'page stack'}>
-          {models ? (
-            <Models />
+        <main key={route + ':' + jump} className={tab ? 'batch' : 'page stack'}>
+          {evaluation ? (
+            <Evaluation />
+          ) : models ? (
+            <Models projectId={modelProject} />
           ) : create || edit ? (
             <ProjectEditor id={edit} />
           ) : p && b && tab ? (
-            <BatchPage p={p} b={b} tab={tab} />
+            <BatchPage
+              p={p}
+              b={b}
+              tab={tab}
+              finding={match?.[4]}
+              page={match?.[5] ? Number(match[5]) : undefined}
+            />
           ) : (
             <Overview />
           )}
@@ -143,5 +190,13 @@ function App() {
 // The local launcher exchanges the one-time credential and redirects (303).
 // Never retain query parameters or treat one as an API token.
 const hash = /^#\/[\w/-]*$/.test(location.hash) ? location.hash : ''
-if (location.search || hash !== location.hash) history.replaceState(null, '', location.pathname + hash)
+if (location.search || hash !== location.hash)
+  history.replaceState(null, '', location.pathname + hash)
+// The host may switch in place or navigate to a new local session.
+window.addEventListener('workspacechange', workspaceChanged)
+window.addEventListener('devaudit:workspace-changed', workspaceChanged)
+window.addEventListener('pagehide', workspaceChanged)
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) location.reload()
+})
 createRoot(document.getElementById('root')!).render(<App />)

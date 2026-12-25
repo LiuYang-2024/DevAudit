@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, ApiError, authSignal, collect, Intent } from './api.ts'
-import { conflicts, delivery, modes, statuses } from './domain.ts'
+import { compatible, conflicts, delivery, modes, statuses } from './domain.ts'
 import type { Latest, Mode, ProjectQuery, ProjectRow, Status } from './types.ts'
 import { Icon, Notice, Skeleton, Title, batchLink, settings, useAction, useLoad } from './ui.tsx'
 
@@ -65,12 +65,25 @@ export function Overview() {
       p,
       async (live) => {
         if (row.strict_offline || row.mode === 'static_only') {
-          const { config } = await api.project(p)
+          const { config, routing } = await api.project(p)
           if (!live()) return
-          const model =
+          const models =
             config.strict_offline && config.ai_provider_mode === 'byom_api'
-              ? (await collect(api.profiles, authSignal)).find((m) => m.id === config.ai_profile_id)
-              : undefined
+              ? await collect(api.profiles, authSignal)
+              : []
+          const model = models.find((m) => m.id === config.ai_profile_id)
+          if (
+            config.strict_offline &&
+            config.ai_provider_mode === 'byom_api' &&
+            routing &&
+            Object.values(routing.effective).some(
+              (id) => id && !models.some((m) => m.id === id && compatible(m, true)),
+            )
+          )
+            throw new ApiError(400, {
+              code: 'STRICT_OFFLINE_CONFLICT',
+              message: '节点路由包含非本机配置，请在模型设置核对有效绑定。',
+            })
           if (!live()) return
           const issues = conflicts(config, model)
           if (issues.length)
@@ -80,10 +93,14 @@ export function Overview() {
             })
         }
         const next = await api.start(p, intent)
-        if (live() && next.project_id === p) location.hash = batchLink(p, next.batch_id)
+        if (live() && (!next.project_id || next.project_id === p))
+          location.hash = batchLink(p, next.batch_id)
       },
       (e) => {
-        if (e instanceof ApiError && ['STATE_CONFLICT', 'IDEMPOTENCY_CONFLICT'].includes(e.problem.code))
+        if (
+          e instanceof ApiError &&
+          ['STATE_CONFLICT', 'IDEMPOTENCY_CONFLICT'].includes(e.problem.code)
+        )
           intent.reset()
         refresh()
       },
@@ -149,7 +166,13 @@ export function Overview() {
               </option>
             ))}
           </select>
-          <button disabled={busy} onClick={refresh} title="刷新" aria-label="刷新" className="square">
+          <button
+            disabled={busy}
+            onClick={refresh}
+            title="刷新"
+            aria-label="刷新"
+            className="square"
+          >
             <Icon name="refresh" />
           </button>
         </div>
@@ -266,7 +289,9 @@ export function Overview() {
             ) : (
               <div className="empty panel">
                 <Icon name="folder_open" />
-                <h2>{filtered ? '没有匹配的项目' : result.total ? '本页暂无项目' : '尚未创建项目'}</h2>
+                <h2>
+                  {filtered ? '没有匹配的项目' : result.total ? '本页暂无项目' : '尚未创建项目'}
+                </h2>
                 {filtered ? (
                   <button
                     onClick={() => {

@@ -4,6 +4,8 @@ import { useGate, useSubmission, type Context } from './BatchUI.tsx'
 import { batchLink, focusField, Icon, Modal, Notice, Skeleton, useAction, useLoad } from './ui.tsx'
 import { aligned, canEdit, exportReason, saveFile } from './batchState.ts'
 import {
+  fuzzScope,
+  validFuzz,
   FieldError,
   initialDraft,
   paramState,
@@ -19,6 +21,7 @@ import type { Plan } from './types.ts'
 
 interface DraftSnapshot {
   plan: Plan
+  fuzz: boolean
   draft: Draft[]
 }
 function differences(old: DraftSnapshot, next: Plan) {
@@ -115,6 +118,11 @@ function PlanLoader(ctx: Context) {
           </span>
         </div>
         <Notice tone="review">{message}</Notice>
+        {previous && previous.fuzz !== !!plan.fuzz?.enabled && (
+          <Notice tone="review">
+            上次草稿的只读边界检测为{previous.fuzz ? '开启' : '关闭'}，请核对当前计划。
+          </Notice>
+        )}
         {!!delta.length && (
           <details>
             <summary>对照上次草稿与当前计划 · {delta.length} 项差异（未自动合并）</summary>
@@ -128,8 +136,8 @@ function PlanLoader(ctx: Context) {
         runIntent={runIntent}
         {...ctx}
         plan={plan}
-        remember={(draft) => {
-          last.current = draft ? { plan, draft } : undefined
+        remember={(draft, fuzz = false) => {
+          last.current = draft ? { plan, draft, fuzz } : undefined
         }}
         inform={setMessage}
       />
@@ -140,7 +148,7 @@ type Props = Context & {
   plan: Plan
   saveIntent: Intent
   runIntent: Intent
-  remember: (d?: Draft[]) => void
+  remember: (d?: Draft[], fuzz?: boolean) => void
   inform: (message: string) => void
 }
 function Editor({
@@ -159,6 +167,9 @@ function Editor({
     draft.some((d, i) => d.selected !== p.cases[i].selected),
   )
   const [index, select] = useState(0)
+  const [fuzz, setFuzz] = useState(!!p.fuzz?.enabled)
+  const [confirmFuzz, setConfirmFuzz] = useState(false)
+  const scope = fuzzScope(b, p, draft)
   const [approve, setApprove] = useState(false)
   const [modal, show] = useState(false)
   const [confirmed, confirm] = useState(false)
@@ -173,15 +184,18 @@ function Editor({
   const mutating = selected.filter(writes)
   const missing = cases.filter((c, i) => paramState(c, draft[i]) === 'missing')
   const noExport = exportReason(b, p, dirty || approve)
-  const dynamic = !gate.invalid && resumeBody(b, p, false, true)
+  const dynamic = !gate.invalid && resumeBody(b, p, false, true, fuzz)
   function reset() {
+    setConfirmFuzz(false)
     setApprove(false)
     show(false)
     confirm(false)
   }
-  function edit(next: Draft[]) {
+  function edit(next: Draft[], enabled = fuzz) {
     setDraft(next)
-    remember(next)
+    const nextFuzz = enabled && !fuzzScope(b, p, next).reason
+    setFuzz(nextFuzz)
+    remember(next, nextFuzz)
     markDirty(true)
     reset()
     inform('')
@@ -193,9 +207,10 @@ function Editor({
   }
   function failed(error: unknown) {
     reset()
+    if (error instanceof ApiError && error.status === 400) focusField('fuzz')
     const code = error instanceof ApiError ? error.problem.code : ''
     if (!(error instanceof ApiError) || error.status >= 500 || error.status === 409) {
-      remember(draft)
+      remember(draft, fuzz)
       inform(
         code === 'PLAN_MODIFIED' || code === 'BATCH_VERSION_CONFLICT'
           ? '计划已更新，请重新核对。未自动提交。'
@@ -210,7 +225,7 @@ function Editor({
     if (!editable) return
     let body: ReturnType<typeof planInput>
     try {
-      body = planInput(b, p, draft, approve)
+      body = planInput(b, p, draft, approve, fuzz)
     } catch (e) {
       if (e instanceof FieldError) open(e.index, e.field)
       action.setError((e as Error).message)
@@ -231,7 +246,7 @@ function Editor({
   }
   function run(staticOnly: boolean) {
     if (!editable || dirty || approve || (!staticOnly && gate.invalid)) return
-    const body = resumeBody(b, p, staticOnly, confirmed)
+    const body = resumeBody(b, p, staticOnly, confirmed, confirmFuzz)
     if (!body) return
     reset()
     action.run(
@@ -269,6 +284,62 @@ function Editor({
     hasReadonly && cases.every((c, i) => writes(c) || prohibited(b, c) || draft[i].selected)
   return (
     <>
+      <div className="plan-info">
+        <div className="between">
+          <label className="check">
+            <input
+              type="checkbox"
+              id="fuzz"
+              checked={fuzz}
+              disabled={!editable || (!fuzz && !!scope.reason)}
+              onChange={(e) => {
+                edit(draft, e.target.checked)
+              }}
+            />
+            只读边界 Fuzzing · Schemathesis {dirty && <span className="badge missing">未保存</span>}
+          </label>
+          <small>
+            {scope.reason ||
+              '额外请求上限 ' + p.fuzz!.max_requests + ' 次 / 批，写操作全部排除，独立于导出'}
+          </small>
+        </div>
+        {!dirty && !validFuzz(b, p) && (
+          <Notice>已保存的范围或预算不合规，动态执行已锁定。请重读或关闭后保存。</Notice>
+        )}
+        <details>
+          <summary>
+            展开范围 · 符合条件 {scope.ids.length} · 已保存纳入 {p.fuzz?.case_ids.length ?? 0}
+          </summary>
+          <p>仅 GET、HEAD、OPTIONS。写确认不扩大范围。实际范围以保存后重读的计划为准。</p>
+          {p.fuzz?.sample_digest && <code>已保存样本摘要 · {p.fuzz.sample_digest}</code>}
+          <div className="tablewrap max-h-48">
+            <table className="compact">
+              <thead>
+                <tr>
+                  <th>请求</th>
+                  <th>角色</th>
+                  <th>当前草稿</th>
+                  <th>已保存</th>
+                </tr>
+              </thead>
+              <tbody>
+                {scope.rows.map(({ item: c, reason }) => (
+                  <tr key={c.case_id}>
+                    <td>
+                      <code>
+                        {c.method} {c.path}
+                      </code>
+                    </td>
+                    <td>{c.role}</td>
+                    <td>{reason || (fuzz ? '拟纳入' : '开关关闭')}</td>
+                    <td>{p.fuzz?.case_ids.includes(c.case_id) ? '已纳入' : '未纳入'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </div>
       <div className="split plan-split">
         <section className="list-side" aria-label="用例与角色">
           <div className="tools">
@@ -385,7 +456,7 @@ function Editor({
                 className="primary"
                 disabled={!editable || dirty || approve || !dynamic}
                 onClick={() => {
-                  if (mutating.length) {
+                  if (mutating.length || fuzz) {
                     confirm(false)
                     show(true)
                   } else run(false)
@@ -398,32 +469,52 @@ function Editor({
         </div>
       </footer>
       {modal && editable && (
-        <Modal title="确认执行写操作" close={reset}>
+        <Modal title="确认执行范围" close={reset}>
           <div className="stack">
             <p>
               {b.environment} · {b.target_base_url}
             </p>
-            <p className="danger">
-              以下 {mutating.length} 个请求可能新增、修改或删除目标数据。取消不能撤回已派发请求。
-            </p>
-            <ul>
-              {mutating.map((c) => (
-                <li key={c.case_id}>
-                  {c.method} {c.path} · {c.role}
-                </li>
-              ))}
-            </ul>
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={confirmed}
-                onChange={(e) => confirm(e.target.checked)}
-              />
-              确认执行以上写操作
-            </label>
+            {fuzz && (
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={confirmFuzz}
+                  onChange={(e) => setConfirmFuzz(e.target.checked)}
+                />
+                确认执行 Schemathesis 已保存只读范围 · {p.fuzz?.case_ids.length} 个用例，最多{' '}
+                {p.fuzz?.max_requests} 次额外请求
+              </label>
+            )}
+            {!!mutating.length && (
+              <>
+                <p className="danger">
+                  以下 {mutating.length}{' '}
+                  个请求可能新增、修改或删除目标数据。取消不能撤回已派发请求。
+                </p>
+                <ul>
+                  {mutating.map((c) => (
+                    <li key={c.case_id}>
+                      {c.method} {c.path} · {c.role}
+                    </li>
+                  ))}
+                </ul>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={confirmed}
+                    onChange={(e) => confirm(e.target.checked)}
+                  />
+                  确认执行以上写操作
+                </label>
+              </>
+            )}
             <div className="row justify-end">
               <button onClick={reset}>取消</button>
-              <button className="primary" disabled={!confirmed} onClick={() => run(false)}>
+              <button
+                className="primary"
+                disabled={(!!mutating.length && !confirmed) || (fuzz && !confirmFuzz)}
+                onClick={() => run(false)}
+              >
                 执行接口验证
               </button>
             </div>

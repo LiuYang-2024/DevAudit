@@ -1,4 +1,5 @@
 import type {
+  Agent,
   Config,
   Method,
   Profile,
@@ -10,7 +11,11 @@ import type {
   SelfCheck,
   Category,
 } from './types.ts'
-export const modes: Record<Mode, string> = { whitebox: '白盒', blackbox: '黑盒', static_only: '纯静态' }
+export const modes: Record<Mode, string> = {
+  whitebox: '白盒',
+  blackbox: '黑盒',
+  static_only: '纯静态',
+}
 export const statuses: Record<Status, string> = {
   DRAFT: '草稿',
   READY: '就绪',
@@ -94,7 +99,7 @@ export function serialize(c: Config, rows = samples(c)): Config {
   }
   if (c.environment !== 'prod') delete result.confirm_prod
   if (!result.base_url || loopback(result.base_url)) delete result.confirm_remote
-  if (c.ai_provider_mode !== 'byom_api') result.ai_profile_id = null
+  if (!c.ai_provider_mode || c.ai_provider_mode === 'disabled') result.ai_profile_id = null
   return result
 }
 export function validRoot(raw = '') {
@@ -128,7 +133,7 @@ export function localModel(profile?: ProfileInput) {
   )
 }
 type ModelChoice = Omit<Config, 'ai_provider_mode'> & {
-  ai_provider_mode?: Provider | 'local_cli_agent' | 'http_mcp_agent' | 'proxy'
+  ai_provider_mode?: Provider | 'proxy'
 }
 export type Issue = { field: string; message: string; step: number }
 export function conflicts(c: ModelChoice, profile?: ProfileInput): Issue[] {
@@ -176,14 +181,23 @@ export function applyCorrections(c: Config, issues: Issue[]) {
   return next
 }
 export function validate(c: Config, rows: SampleRow[], profiles: Profile[]): Issue[] {
-  const model = profiles.find((m) => m.id === c.ai_profile_id && m.provider_mode === 'byom_api')
+  const model = profiles.find(
+    (m) => m.id === c.ai_profile_id && m.provider_mode === c.ai_provider_mode,
+  )
   const errors = conflicts(c, model)
   function add(field: string, message: string, step = 1) {
     errors.push({ field, message, step })
   }
   if (!c.name.trim()) add('name', '请输入项目名称', 0)
   if (!c.version_ref.trim()) add('version_ref', '请填写声明版本', 0)
-  if (c.environment === 'prod' && !c.confirm_prod) add('confirm_prod', '生产环境须二次确认，强制只读', 0)
+  if (c.environment === 'prod' && !c.confirm_prod)
+    add('confirm_prod', '生产环境须二次确认，强制只读', 0)
+  const manual = c.manual_api_doc_path
+  if (
+    manual != null &&
+    (!manual.trim() || /^(?:[\\/]|[a-z]+:)|(?:^|[\\/])\.\.(?:[\\/]|$)/i.test(manual.trim()))
+  )
+    add('manual_api_doc_path', '请使用授权根内的相对路径，移除文档请点击清空。')
   if (c.mode === 'whitebox' && !c.source_dir?.trim()) add('source_dir', '白盒需要源码目录')
   if (
     (c.mode === 'blackbox' || (c.mode === 'static_only' && !c.source_dir?.trim())) &&
@@ -210,7 +224,8 @@ export function validate(c: Config, rows: SampleRow[], profiles: Profile[]): Iss
       scoped.add(key)
     })
   }
-  if (c.ai_provider_mode === 'byom_api' && !model) add('ai_profile_id', '请选择有效模型配置或纯规则', 2)
+  if (c.ai_provider_mode && c.ai_provider_mode !== 'disabled' && !model)
+    add('ai_profile_id', '请选择有效模型配置或纯规则', 2)
   return errors.sort((a, b) => a.step - b.step)
 }
 
@@ -234,7 +249,14 @@ export function capabilities(c: Config, hasBuild: boolean, hasSamples: boolean) 
     uncertain = true
   }
   if (!c.contract_rules_path) gaps.push('缺契约规范，规则依据不足')
-  if (c.ai_provider_mode === 'byom_api' && c.ai_profile_id) can.push('模型辅助分析（须授权）')
+  if (!c.manual_api_doc_path?.trim()) untested.push('手工 MD 未启用，不影响其他检查')
+  else if (
+    (c.mode !== 'blackbox' && c.source_dir?.trim()) ||
+    (c.openapi_ref?.trim() && (allowsOpenapiUrl(c) || !networkRef(c.openapi_ref)))
+  )
+    can.push('MD ↔ OpenAPI / 源码差异比对 · ' + c.manual_api_doc_path)
+  else gaps.push('手工 MD 等待 OpenAPI 或源码')
+  if (c.ai_provider_mode !== 'disabled' && c.ai_profile_id) can.push('模型辅助分析（须授权）')
   else untested.push('跳过 AI 语义分析与用例生成')
   if (staticOnly) {
     untested.push('纯静态零动态，未验证运行表现')
@@ -291,19 +313,91 @@ export function profileForm(profile?: Profile): ProfileInput {
     provider_mode,
     label,
     is_default,
-    preset_type,
-    base_url,
     model_name,
     timeout_sec,
-    declared_strict_local,
+    ...(agentMode(provider_mode)
+      ? { allowlist_id: profile.allowlist_id }
+      : { preset_type, base_url, declared_strict_local }),
   }
 }
+export function agentMode(mode: Provider) {
+  return mode === 'local_cli_agent' || mode === 'http_mcp_agent'
+}
+export function available(a: Agent) {
+  return (
+    agentMode(a.provider_mode) &&
+    /^[\w-]+$/.test(a.allowlist_id) &&
+    a.availability === 'available' &&
+    a.models.some((m) => !!m.trim())
+  )
+}
+export function requiresSecret(a?: Agent) {
+  return (
+    a?.provider_mode === 'http_mcp_agent' &&
+    (a.requires_secret ??
+      a.requires_secret_ref ??
+      a.secret_required ??
+      a.requires_auth ??
+      a.auth_required) === true
+  )
+}
+export function approved(input: ProfileInput, entry?: Agent) {
+  return (
+    !!entry &&
+    available(entry) &&
+    entry.allowlist_id === input.allowlist_id &&
+    entry.provider_mode === input.provider_mode &&
+    !!input.model_name?.trim() &&
+    entry.models.includes(input.model_name)
+  )
+}
+export function compatible(profile: ProfileInput, offline: boolean) {
+  return !offline || profile.provider_mode === 'disabled' || localModel(profile)
+}
+export function agentInput(input: ProfileInput, entry?: Agent) {
+  if (!approved(input, entry)) throw Error('请先核准本机目录和模型。')
+  const allowed = { ...input }
+  if (!requiresSecret(entry)) delete allowed.secret_ref
+  return profileBody(allowed)
+}
 export function profileBody(input: ProfileInput): ProfileInput
-export function profileBody(input: ProfileInput, original: Profile | undefined): Partial<ProfileInput>
+export function profileBody(
+  input: ProfileInput,
+  original: Profile | undefined,
+): Partial<ProfileInput>
 export function profileBody(input: ProfileInput, original?: Profile): Partial<ProfileInput> {
   const { label, provider_mode, is_default } = input
-  const data = provider_mode === 'disabled' ? { label, provider_mode, is_default } : input
-  if (!original) return data
+  const {
+    allowlist_id,
+    model_name,
+    timeout_sec,
+    secret_ref,
+    base_url,
+    preset_type,
+    declared_strict_local,
+  } = input
+  const common = { label, provider_mode, is_default }
+  const data =
+    provider_mode === 'disabled'
+      ? common
+      : agentMode(provider_mode)
+        ? {
+            ...common,
+            allowlist_id,
+            model_name,
+            timeout_sec,
+            ...(provider_mode === 'http_mcp_agent' && secret_ref ? { secret_ref } : {}),
+          }
+        : {
+            ...common,
+            model_name,
+            timeout_sec,
+            secret_ref,
+            base_url,
+            preset_type,
+            declared_strict_local,
+          }
+  if (!original || original.provider_mode !== provider_mode) return data
   return Object.fromEntries(
     Object.entries(data).filter(
       ([key, val]) =>

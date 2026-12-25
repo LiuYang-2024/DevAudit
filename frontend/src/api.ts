@@ -1,3 +1,4 @@
+import { index } from './search.ts'
 import type * as T from './types.ts'
 
 export interface Problem {
@@ -80,6 +81,12 @@ export class Intent {
 
 const session = new AbortController()
 export const authSignal = session.signal
+authSignal.addEventListener('abort', () => index.clear(true))
+export function workspaceChanged() {
+  session.abort(
+    new ApiError(401, { code: 'LOCAL_AUTH_REQUIRED', message: '工作区已切换，请重新读取。' }),
+  )
+}
 interface Options {
   method?: 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
@@ -91,7 +98,15 @@ interface Options {
 }
 async function request(path: string, options: Options = {}) {
   authSignal.throwIfAborted()
-  const { method = 'GET', body, query, signal, accept = 'application/json', lastId, intent } = options
+  const {
+    method = 'GET',
+    body,
+    query,
+    signal,
+    accept = 'application/json',
+    lastId,
+    intent,
+  } = options
   const params = new URLSearchParams()
   for (const [key, val] of Object.entries(query ?? {}))
     if (val !== undefined && val !== '') params.set(key, String(val))
@@ -111,6 +126,9 @@ async function request(path: string, options: Options = {}) {
   })
   if (!response.ok) {
     const status = response.status
+    const resource = path.match(/^\/(projects|batches|findings)\/([\w-]+)$/)
+    if (status === 404 && resource)
+      index.remove(resource[1] as 'projects' | 'batches' | 'findings', resource[2])
     if (status === 401 || status === 403) {
       const code = status === 401 ? 'LOCAL_AUTH_REQUIRED' : 'ORIGIN_DENIED'
       const error = new ApiError(status, { code, message: remedies[code] })
@@ -128,6 +146,8 @@ async function request(path: string, options: Options = {}) {
 }
 async function json<R>(path: string, options: Options = {}): Promise<R> {
   const result = (await (await request(path, options)).json()) as R
+  authSignal.throwIfAborted()
+  options.signal?.throwIfAborted()
   options.intent?.reset()
   return result
 }
@@ -146,7 +166,10 @@ const post = <R>(path: string, body?: unknown, intent?: Intent) =>
 export const api = {
   // OP-01..07
   projects: (query: T.ProjectQuery = {}, signal?: AbortSignal) =>
-    json<T.Page<T.ProjectRow>>('/projects', { query, signal }),
+    json<T.Page<T.ProjectRow>>('/projects', { query, signal }).then((page) => {
+      if (!signal?.aborted && !authSignal.aborted) index.projects(page.items)
+      return page
+    }),
   createProject: (body: T.Config, intent: Intent) => post<T.Project>('/projects', body, intent),
   project: (p: string, signal?: AbortSignal) => json<T.Project>(project(p), { signal }),
   saveProject: (p: string, body: T.Config) =>
@@ -155,10 +178,13 @@ export const api = {
     post<T.ContractProbe>(project(p) + '/probe-openapi', { source }),
   probeRuntime: (p: string) => post<T.RuntimeProbe>(project(p) + '/probe-runtime'),
   secret: (body: T.SecretInput) => post<T.Secret>('/secrets/session', body),
-  // OP-08..11, 13
+  // OP-08..14
+  detectLocal: (signal?: AbortSignal) => json<T.Catalog>('/ai-profiles/detect-local', { signal }),
+  saveRouting: (body: T.RoutingInput) => json<T.Routing>('/ai-routing', { method: 'PUT', body }),
   profiles: (query: T.Paging = {}, signal?: AbortSignal) =>
     json<T.Page<T.Profile>>('/ai-profiles', { query, signal }),
-  createProfile: (body: T.ProfileInput, intent: Intent) => post<T.Profile>('/ai-profiles', body, intent),
+  createProfile: (body: T.ProfileInput, intent: Intent) =>
+    post<T.Profile>('/ai-profiles', body, intent),
   updateProfile: (m: string, body: Partial<T.ProfileInput>) =>
     json<T.Profile>(model(m), { method: 'PATCH', body }),
   deleteProfile: (m: string) => json<{ deleted: boolean }>(model(m), { method: 'DELETE' }),
@@ -166,8 +192,11 @@ export const api = {
     post<T.SelfCheck>(model(m) + '/self-check', body),
   // OP-15..20
   start: (p: string, intent: Intent) => post<T.Batch>(project(p) + '/batches', undefined, intent),
-  preview: (b: string, query: T.Paging & { include_payload?: boolean } = {}, signal?: AbortSignal) =>
-    json<T.Preview>(batch(b) + '/privacy-preview', { query, signal }),
+  preview: (
+    b: string,
+    query: T.Paging & { include_payload?: boolean } = {},
+    signal?: AbortSignal,
+  ) => json<T.Preview>(batch(b) + '/privacy-preview', { query, signal }),
   downloadPreview: async (b: string) =>
     (
       await request(batch(b) + '/privacy-preview', {
@@ -176,7 +205,11 @@ export const api = {
     ).blob(),
   consent: (b: string, body: T.Consent, intent: Intent) =>
     post<T.Batch>(batch(b) + '/privacy-consent', body, intent),
-  batch: (b: string, signal?: AbortSignal) => json<T.BatchDetail>(batch(b), { signal }),
+  batch: (b: string, signal?: AbortSignal) =>
+    json<T.BatchDetail>(batch(b), { signal }).then((row) => {
+      if (!signal?.aborted && !authSignal.aborted && row.batch_id === b) index.batch(row)
+      return row
+    }),
   events,
   cancel: (b: string, expected_version: number, intent: Intent) =>
     post<Pick<T.Batch, 'batch_id' | 'cancel_requested' | 'version'>>(
@@ -186,7 +219,10 @@ export const api = {
     ),
   // OP-21..29
   findings: (b: string, query: T.Paging = {}, signal?: AbortSignal) =>
-    json<T.Page<T.Finding>>(batch(b) + '/findings', { query, signal }),
+    json<T.Page<T.Finding>>(batch(b) + '/findings', { query, signal }).then((page) => {
+      if (!signal?.aborted && !authSignal.aborted) index.findings(b, page)
+      return page
+    }),
   evidence: (f: string, signal?: AbortSignal) => json<T.Evidence>(finding(f), { signal }),
   review: (f: string, body: T.ReviewInput, intent: Intent) =>
     post<T.ReviewResult>(finding(f) + '/review', body, intent),
@@ -198,6 +234,31 @@ export const api = {
   downloadCases: async (b: string) =>
     (await request(batch(b) + '/test-cases/export', { accept: 'application/zip' })).blob(),
   report: (b: string, signal?: AbortSignal) => json<T.Report>(batch(b) + '/report', { signal }),
+  batches: (p: string, query: T.Paging = {}, signal?: AbortSignal) =>
+    json<T.Page<T.Side>>(project(p) + '/batches', { query, signal }),
+  compare: (p: string, query: T.CompareQuery, signal?: AbortSignal) => {
+    const {
+      base_batch_id: base,
+      target_batch_id: target,
+      base_revision: a,
+      target_revision: b,
+    } = query
+    if (
+      id(base) === id(target) ||
+      (a === undefined) !== (b === undefined) ||
+      [a, b].some((v) => v !== undefined && (!Number.isSafeInteger(v) || v < 1))
+    )
+      throw new ApiError(400, {
+        code: 'INVALID_INPUT',
+        message: '请选择两个不同批次，续页需同时指定双方修订。',
+      })
+    return json<T.Comparison>(project(p) + '/compare', { query, signal })
+  },
+  startRun: (body: T.RunInput, intent: Intent) => post<T.Accepted>('/eval/runs', body, intent),
+  runs: (
+    query: T.Paging & { experiment?: T.Experiment; run_id?: string } = {},
+    signal?: AbortSignal,
+  ) => json<T.Page<T.Run>>('/eval/runs', { query, signal }),
   async downloadReport(b: string, format: 'html' | 'md', report_revision?: number) {
     const response = await request(batch(b) + '/report/export', {
       query: { format, report_revision },
@@ -224,7 +285,11 @@ export const api = {
 }
 
 // Caller reconciles OP-18 on disconnect before opening a fresh stream.
-async function* events(b: string, signal: AbortSignal, lastId?: number): AsyncGenerator<T.BatchEvent> {
+async function* events(
+  b: string,
+  signal: AbortSignal,
+  lastId?: number,
+): AsyncGenerator<T.BatchEvent> {
   const response = await request(batch(b) + '/events', {
     accept: 'text/event-stream',
     signal,
@@ -244,8 +309,9 @@ async function* events(b: string, signal: AbortSignal, lastId?: number): AsyncGe
       buffer = frames.pop()!
       for (const frame of frames) {
         const seq = frame.match(/^id: *(\d+)\s*$/m)
-        const event = frame.match(/^event: *(snapshot|stage|progress|warning|terminal)\s*$/m)?.[1] as
-          T.BatchEvent['event'] | undefined
+        const event = frame.match(
+          /^event: *(snapshot|stage|progress|warning|terminal)\s*$/m,
+        )?.[1] as T.BatchEvent['event'] | undefined
         if (!seq || !event) continue
         const seq_id = Number(seq[1])
         // A new stream may reset a purged cursor once. Never rewind midstream.
@@ -262,7 +328,8 @@ async function* events(b: string, signal: AbortSignal, lastId?: number): AsyncGe
         first = false
         cursor = seq_id
         yield { ...data, event, seq_id }
-        if (event === 'terminal' || ['REPORT_READY', 'FAILED', 'CANCELLED'].includes(data.status)) return
+        if (event === 'terminal' || ['REPORT_READY', 'FAILED', 'CANCELLED'].includes(data.status))
+          return
       }
     }
   } finally {

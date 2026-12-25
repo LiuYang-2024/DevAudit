@@ -25,7 +25,8 @@ export function SecretDialog({
   const action = useAction()
   const [blocked, block] = useState(false)
   const batch = binding.scope === 'target' && 'batch_id' in binding
-  const role = binding.scope === 'target' ? (batch ? binding.roles[index] : binding.role) : undefined
+  const role =
+    binding.scope === 'target' ? (batch ? binding.roles[index] : binding.role) : undefined
   const missing =
     binding.scope === 'target'
       ? !role || !(batch ? binding.batch_id : binding.project_id)
@@ -61,7 +62,11 @@ export function SecretDialog({
     )
   }
   return (
-    <Modal title={role ? '补填角色凭证 · ' + role : '模型 API Key'} close={close} locked={!!action.busy}>
+    <Modal
+      title={role ? '补填角色凭证 · ' + role : '模型 API Key'}
+      close={close}
+      locked={!!action.busy}
+    >
       <form
         className="stack"
         onSubmit={(e) => {
@@ -74,6 +79,11 @@ export function SecretDialog({
             ? '仅更新批次 ' + binding.batch_id + ' 冻结的角色绑定。'
             : '凭证仅用于本机会话，提交后输入将清空。'}
         </p>
+        {binding.scope === 'ai' && binding.ai_profile_id && (
+          <p>
+            模型原绑定 · <code>{binding.ai_profile_id}</code>
+          </p>
+        )}
         {missing ? (
           <Notice>缺少明确的凭证绑定，请返回核对原操作。</Notice>
         ) : blocked ? (
@@ -194,7 +204,9 @@ export function RoleEditor({
           close={() => setEdit(undefined)}
           done={(secret) => {
             const row = { ...edit, secret_ref: secret.secret_ref }
-            change(edit.secret_ref ? rows.map((r) => (r.role === edit.role ? row : r)) : [...rows, row])
+            change(
+              edit.secret_ref ? rows.map((r) => (r.role === edit.role ? row : r)) : [...rows, row],
+            )
             setMasks({ ...masks, [edit.role]: secret.secret_mask })
             setEdit(undefined)
             setRole('')

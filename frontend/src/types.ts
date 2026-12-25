@@ -1,4 +1,4 @@
-// v0.3-M1a-frozen. IDs are opaque. Never serialize response objects as inputs.
+// v0.3-M1b-frozen. IDs are opaque. Never serialize response objects as inputs.
 export interface Paging {
   page?: number
   page_size?: number
@@ -35,7 +35,8 @@ export type Category =
   | 'contract_mismatch'
   | 'unverified'
 export type Method = 'GET' | 'HEAD' | 'OPTIONS' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
-export type Provider = 'disabled' | 'byom_api'
+export type AgentMode = 'local_cli_agent' | 'http_mcp_agent'
+export type Provider = 'disabled' | 'byom_api' | AgentMode
 export type Preset = 'openai_compatible' | 'gemini' | 'ollama' | 'custom'
 export interface Policy {
   blocking_min_severity?: Severity
@@ -65,6 +66,7 @@ export interface Config {
   strong_build_check?: boolean
   blocking_policy?: Policy
   source_dir?: string | null
+  manual_api_doc_path?: string | null
   requirements_path?: string | null
   openapi_ref?: string | null
   contract_rules_path?: string | null
@@ -81,6 +83,7 @@ export interface Config {
 }
 export interface Project {
   project_id: string
+  routing?: Routing
   config: Config
   warnings: string[]
 }
@@ -126,6 +129,7 @@ export interface Secret {
 export interface ProfileInput {
   label: string
   provider_mode: Provider
+  allowlist_id?: string | null
   preset_type?: Preset
   base_url?: string
   model_name?: string
@@ -151,6 +155,8 @@ export interface SelfCheck {
 export type ContractConsistency = 'verified_match' | 'unverifiable' | 'mismatch_detected'
 export type BuildConsistency = ContractConsistency | 'user_declared_only'
 export interface Batch {
+  routing?: Routing
+  missing_ai_profile_ids?: string[]
   batch_id: string
   project_id: string
   version_ref: string
@@ -179,7 +185,7 @@ export type BatchDetail = Batch & ExportState
 type JsonObject = Record<string, unknown>
 export interface Preview {
   payload_digest: string
-  receivers: { host: string; model: string }[]
+  receivers: { host: string; model: string; nodes?: NodeName[]; ai_profile_id?: string }[]
   categories: string[]
   fragments: number
   filtered: number
@@ -220,6 +226,9 @@ export interface Finding {
     | 'dynamic_playwright'
     | 'human_review'
   evidence_scope: string
+  path?: string | null
+  endpoint_path?: string | null
+  api_path?: string | null
   location_ref: string | null
   path_valid: boolean
   symbol_aligned: boolean | null
@@ -240,6 +249,7 @@ export type ExecStatus =
   | 'SKIPPED_MISSING_PARAM'
   | 'UNKNOWN_OUTCOME'
 export interface Attempt {
+  runner?: 'httpx' | 'schemathesis'
   attempt_id?: string
   case_id: string
   attempt_no: number
@@ -272,6 +282,7 @@ export type ReviewResult =
   | { report_revision: number; delivery_recommendation: Delivery }
   | { report_revision: null; resolved_attempt_id: string; batch_status: 'CANCELLED' | 'FAILED' }
 export interface Evidence extends Finding {
+  locations?: Location[]
   requirement: string | null
   diff: string | null
   code_location: string | null
@@ -308,6 +319,7 @@ export interface Case extends CaseEdit {
   yaml_raw: string
 }
 export interface Plan extends ExportState {
+  fuzz?: Fuzz
   batch_id: string
   version: number
   plan_revision: number
@@ -315,6 +327,7 @@ export interface Plan extends ExportState {
   cases: Case[]
 }
 export interface PlanInput {
+  fuzz_enabled?: boolean
   expected_plan_revision: number
   cases: CaseEdit[]
   confirm_readonly_export?: boolean
@@ -325,6 +338,7 @@ export type Resume = { expected_version: number } & (
       action: 'run_dynamic'
       expected_plan_revision: number
       plan_digest: string
+      confirm_fuzz?: boolean
       confirm_mutating?: boolean
     }
 )
@@ -347,4 +361,138 @@ export interface Report {
   untested: string[]
   exceptions: Review[]
   entries: Finding[]
+}
+
+export interface Agent {
+  allowlist_id: string
+  provider_mode: AgentMode
+  label: string
+  availability: 'available' | 'missing' | 'blocked'
+  models: string[]
+  source?: string
+  base_url?: string | null
+  endpoint?: string | null
+  requires_secret_ref?: boolean
+  requires_auth?: boolean
+  secret_required?: boolean
+  requires_secret?: boolean
+  auth_required?: boolean
+}
+export interface Catalog {
+  items: Agent[]
+  warnings: string[]
+}
+export type NodeName = 'embedding' | 'alignment' | 'test_gen' | 'cross_verify'
+export type Routes = Record<NodeName, string | null>
+export interface Routing {
+  revision: number
+  routes: Routes
+  effective: Routes
+  active_nodes: NodeName[]
+}
+export interface RoutingInput {
+  project_id: string
+  expected_revision: number
+  routes: Routes
+}
+export interface Location {
+  kind: 'md' | 'openapi' | 'ast'
+  ref: string
+  start?: number
+  end?: number
+  field?: string
+}
+export interface Fuzz {
+  available: boolean
+  enabled: boolean
+  case_ids: string[]
+  max_requests: number
+  sample_digest: string | null
+  reason: string | null
+}
+export type Side = Pick<
+  Report,
+  | 'batch_id'
+  | 'report_revision'
+  | 'build_consistency'
+  | 'contract_consistency'
+  | 'execution_scope'
+  | 'delivery_recommendation'
+> & { version_ref: string; status?: 'REPORT_READY' }
+export type Kind =
+  'new_issue' | 'fixed_verified' | 'regressed' | 'evidence_upgraded' | 'untested_in_target'
+export interface Change {
+  kind: Kind
+  checkpoint_id: string
+  base_finding_id: string | null
+  target_finding_id: string | null
+  attempt_ids: string[]
+  reason: string
+}
+export type CompareQuery = Paging & {
+  base_batch_id: string
+  target_batch_id: string
+  kind?: Kind
+} & (
+    | { base_revision: number; target_revision: number }
+    | { base_revision?: never; target_revision?: never }
+  )
+export interface Comparison {
+  base: Side
+  target: Side
+  counts: Record<Kind, number>
+  changes: Page<Change>
+}
+export type Experiment = 'E0-static' | 'E0' | 'E1' | 'E1b'
+export interface RunInput {
+  suite: 'demo-report-app'
+  experiment: Experiment
+  ai_profile_id?: string
+  strict_offline?: boolean
+}
+export interface Accepted {
+  run_id: string
+  batch_id: string
+  status: Status
+}
+export type Metric =
+  | 'checkpoint_coverage'
+  | 'verdict_accuracy'
+  | 'fpr'
+  | 'fnr'
+  | 'positive_pass_rate'
+  | 'category_accuracy'
+  | 'location_accuracy'
+  | 'ai_schema_pass_rate'
+  | 'duplicate_rate'
+  | 'out_of_scope_misjudgments'
+  | 'extra_findings_count'
+export type Breakdown = Partial<Record<Metric, { numerator: number; denominator: number }>>
+export type Metrics = Partial<Record<Metric, number | null>> & {
+  breakdown?: Breakdown
+  security_details?: JsonObject
+  stage_durations_ms?: Record<string, number>
+}
+export interface Run {
+  run_id: string
+  batch_id: string | null
+  status: Status | null
+  suite: string
+  experiment: Experiment
+  created_at: string
+  comparable: boolean
+  reason: string | null
+  metrics: Metrics | null
+  common_metrics?: Metrics | null
+  breakdown?: Breakdown
+  common_breakdown?: Breakdown
+  security_pass: boolean | null
+  security_details?: JsonObject
+  stage_durations_ms?: Record<string, number>
+  experiment_snapshot_json: JsonObject & {
+    dataset_version?: string | null
+    scoring_version?: string | null
+    applicable_checkpoints?: string[]
+    routing?: Routing
+  }
 }

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { index as searchIndex } from './search.ts'
 import { api, ApiError, Intent } from './api.ts'
 import { categories, delivery } from './domain.ts'
 import {
@@ -26,12 +27,12 @@ export function Tags({ item: f }: { item: Finding }) {
   )
 }
 
-export function Workbench(ctx: Context) {
-  const [page, setPage] = useState(1)
+export function Workbench(ctx: Context & { initial?: string; initialPage?: number }) {
+  const [page, setPage] = useState(ctx.initialPage ?? 1)
   const [filter, setFilter] = useState<Verdict>()
   const [severity, setSeverity] = useState('')
   const [blocking, setBlocking] = useState(false)
-  const [selected, select] = useState('')
+  const [selected, select] = useState(ctx.initial ?? '')
   const [reviewing, setReviewing] = useState(false)
   const list = useRef<HTMLDivElement>(null)
   const key = ctx.epoch + '-' + page
@@ -43,6 +44,16 @@ export function Workbench(ctx: Context) {
     key,
   )
   const result = rows.data?.key === key ? rows.data.result : undefined
+  const stale = !!(
+    selected &&
+    ctx.initialPage &&
+    selected === ctx.initial &&
+    result &&
+    !result.items.some((f) => f.finding_id === selected)
+  )
+  useEffect(() => {
+    if (stale) searchIndex.remove('findings', selected)
+  }, [stale, selected])
   const visible =
     result?.items.filter(
       (f) =>
@@ -173,7 +184,15 @@ export function Workbench(ctx: Context) {
         )}
       </section>
       <section className="detail stack" aria-label="证据详情面板">
-        {selected ? (
+        {selected && ctx.initialPage && !result ? (
+          rows.error ? (
+            <Notice>{rows.error}</Notice>
+          ) : (
+            <Skeleton />
+          )
+        ) : stale ? (
+          <Notice>原发现已失效或分页已变化，请重新选择。</Notice>
+        ) : selected ? (
           <EvidencePane key={selected} ctx={ctx} id={selected} onBusy={setReviewing} />
         ) : (
           <div className="empty">
@@ -197,7 +216,7 @@ function EvidencePane({
   onBusy: (v: boolean) => void
 }) {
   const { batch: b, epoch, refresh, locked } = ctx
-  const [tab, setTab] = useState(0)
+  const [tab, setTab] = useState<number>()
   const [decision, choose] = useState<Review['decision']>()
   const [reason, setReason] = useState('')
   const [attempt, setAttempt] = useState('')
@@ -211,8 +230,15 @@ function EvidencePane({
       api.evidence(id, signal),
       ready ? readReport(b, signal) : undefined,
     ])
-    if (item.finding_id !== id)
+    if (
+      item.finding_id !== id ||
+      (ctx.batch.status === 'REPORT_READY' &&
+        report &&
+        !report.entries.some((f) => f.finding_id === id))
+    ) {
+      searchIndex.remove('findings', id)
       throw new ApiError(404, { code: 'NOT_FOUND', message: '资源不可见' })
+    }
     return { item, report, epoch }
   }, String(epoch))
   useEffect(() => {
@@ -232,6 +258,9 @@ function EvidencePane({
   const allowed = ready || (offline && !!unknown.length)
   const busy = locked || !!action.busy
   const report = data.data?.report
+  const currentTab =
+    tab ??
+    (f.checkpoint_id === 'CP-09' && f.exchange ? 3 : f.checkpoint_id === 'CP-04' && f.diff ? 2 : 0)
   const texts = [
     f.code_location,
     f.requirement,
@@ -289,20 +318,59 @@ function EvidencePane({
           <Tags item={f} />
         </div>
         <h2>{f.title}</h2>
+        {(f.checkpoint_id === 'CP-04' || !!f.locations?.length) && (
+          <div className="grid gap-3 lg:grid-cols-2 my-3">
+            {['手工文档', '实现 / 契约'].map((title, i) => {
+              const side = f.locations?.filter((l) => (l.kind === 'md') === (i === 0))
+              return (
+                <section key={title} className="paper">
+                  <h3>{title}</h3>
+                  {side?.length ? (
+                    side.map((l, j) => (
+                      <div key={j} className="mt-2">
+                        <strong>
+                          {l.kind} · {l.field ?? '未提供字段'}
+                        </strong>
+                        <div>
+                          <button
+                            className="jump"
+                            onClick={() => {
+                              setTab(l.kind === 'ast' ? 0 : 2)
+                              focusField('evidence-content')
+                            }}
+                          >
+                            <code>
+                              {l.ref}
+                              {l.start &&
+                                ' · L' + l.start + (l.end && l.end !== l.start ? '–' + l.end : '')}
+                            </code>
+                            <Icon name="arrow_downward" />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <p>未提供此侧定位，证据不足。</p>
+                  )}
+                </section>
+              )
+            })}
+          </div>
+        )}
         <p>
           {f.evidence_source} · {f.evidence_scope}
         </p>
       </div>
       <div className="evidence-tabs" aria-label="证据分区">
         {['代码位置', '需求原文', '契约差异', '脱敏实跑报文'].map((t, i) => (
-          <button key={t} aria-pressed={i === tab} onClick={() => setTab(i)}>
+          <button key={t} aria-pressed={i === currentTab} onClick={() => setTab(i)}>
             {t}
           </button>
         ))}
       </div>
-      <div className="paper">
-        {!tab && <p className="border-b pb-2 mb-2">{f.location_ref ?? '暂无定位'}</p>}
-        <pre>{texts[tab] ?? '此项证据不可用或已清理。'}</pre>
+      <div className="paper" id="evidence-content" tabIndex={-1}>
+        {!currentTab && <p className="border-b pb-2 mb-2">{f.location_ref ?? '暂无定位'}</p>}
+        <pre>{texts[currentTab] ?? '此项证据不可用或已清理。'}</pre>
       </div>
       <div>
         <h3>证据核验 · {f.evidence_verified ? '引用已核验' : '引用未核验'}</h3>

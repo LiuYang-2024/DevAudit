@@ -1,3 +1,4 @@
+import { disclosed } from './routing.ts'
 import type {
   Batch,
   BatchDetail,
@@ -37,8 +38,8 @@ export const cancellable = (b: Batch) =>
   ].includes(b.status)
 export const canDecide = (b: Batch) => b.status === 'WAITING_PRIVACY' && !b.cancel_requested
 export const canEdit = (b: Batch) => b.status === 'WAITING_HUMAN' && !b.cancel_requested
-export function canAllow(preview: Preview) {
-  return !!(preview.receivers.length && preview.payload?.items.length && preview.payload_digest)
+export function canAllow(preview: Preview, b?: Batch) {
+  return !!(disclosed(preview, b) && preview.payload?.items.length && preview.payload_digest)
 }
 export type Choice = { digest: string; decision: Consent['decision']; epoch: number }
 export function activeChoice(

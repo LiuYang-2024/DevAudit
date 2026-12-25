@@ -12,6 +12,7 @@ import type {
   ProbeSource,
 } from './types.ts'
 import {
+  compatible,
   draft,
   serialize,
   samples,
@@ -25,7 +26,17 @@ import {
   type Issue,
   type SampleRow,
 } from './domain.ts'
-import { Icon, Title, Modal, Notice, Skeleton, focusField, settings, useLoad, useAction } from './ui.tsx'
+import {
+  Icon,
+  Title,
+  Modal,
+  Notice,
+  Skeleton,
+  focusField,
+  settings,
+  useLoad,
+  useAction,
+} from './ui.tsx'
 import { Materials } from './Materials.tsx'
 import { Models } from './Models.tsx'
 
@@ -39,7 +50,12 @@ function Baseline({ c, change }: { c: Config; change: Change }) {
       <div className="fields">
         <label>
           项目名称 *
-          <input required id="name" value={c.name} onChange={(e) => change({ name: e.target.value })} />
+          <input
+            required
+            id="name"
+            value={c.name}
+            onChange={(e) => change({ name: e.target.value })}
+          />
         </label>
         <label>
           声明版本 *
@@ -152,16 +168,30 @@ function Policy({
             onChange={(e) =>
               change({
                 ai_profile_id: e.target.value || null,
-                ai_provider_mode: e.target.value ? 'byom_api' : 'disabled',
+                ai_provider_mode:
+                  profiles.find((m) => m.id === e.target.value)?.provider_mode ?? 'disabled',
               })
             }
           >
             <option value="">纯规则 · disabled</option>
+            {c.ai_profile_id &&
+              !profiles.some(
+                (m) => m.id === c.ai_profile_id && m.provider_mode === c.ai_provider_mode,
+              ) && (
+                <option value={c.ai_profile_id} disabled>
+                  原模型不可用，请重新选择
+                </option>
+              )}
             {profiles
-              .filter((m) => m.provider_mode === 'byom_api')
+              .filter(
+                (m) =>
+                  m.provider_mode !== 'disabled' &&
+                  (m.id !== c.ai_profile_id || m.provider_mode === c.ai_provider_mode),
+              )
               .map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label} · {m.model_name}
+                <option key={m.id} value={m.id} disabled={!compatible(m, !!c.strict_offline)}>
+                  {m.label} · {m.provider_mode} · {m.model_name}{' '}
+                  {!compatible(m, !!c.strict_offline) && '· 严格离线不可用'}
                 </option>
               ))}
           </select>
@@ -202,7 +232,9 @@ function Policy({
                 const next = { ...overrides }
                 if (!e.target.value) delete next[k]
                 else next[k] = e.target.value === 'true'
-                change({ blocking_policy: { ...c.blocking_policy, blocking_category_overrides: next } })
+                change({
+                  blocking_policy: { ...c.blocking_policy, blocking_category_overrides: next },
+                })
               }}
             >
               <option value="">跟随阈值</option>
@@ -239,6 +271,7 @@ export function ProjectEditor({ id }: { id?: string }) {
   const [rows, setRows] = useState<SampleRow[]>([])
   const [step, setStep] = useState(0)
   const [manage, setManage] = useState(false)
+  const [reconcile, setReconcile] = useState(false)
   const [saved, setSaved] = useState(false)
   const [contract, setContract] = useState<ContractProbe>()
   const [runtime, setRuntime] = useState<RuntimeProbe>()
@@ -255,21 +288,21 @@ export function ProjectEditor({ id }: { id?: string }) {
   const missingModel =
     c.ai_profile_id &&
     profiles.data &&
-    !models.some((m) => m.id === c.ai_profile_id && m.provider_mode === 'byom_api')
-  useEffect(() => {
-    if (missingModel)
-      setConfig((current) => ({ ...current, ai_provider_mode: 'disabled', ai_profile_id: null }))
-  }, [missingModel])
+    !models.some((m) => m.id === c.ai_profile_id && m.provider_mode === c.ai_provider_mode)
+
   const selected = models.find((m) => m.id === c.ai_profile_id)
   const blocked = conflicts(c, selected)
   const issues = validate(c, rows, models)
   const body = serialize(c, rows)
   if (body.exclude_globs) body.exclude_globs = body.exclude_globs.filter((s) => s.trim())
-  const unchanged = !!original && JSON.stringify(body) === JSON.stringify(serialize(draft(original)))
+  const unchanged =
+    !!original && JSON.stringify(body) === JSON.stringify(serialize(draft(original)))
   const preview = capabilities(
     c,
     !!runtime?.reachable && !!runtime.build_ref,
-    !!(rows.some((r) => r.name && r.value) || c.scoped_samples?.some((r) => r.param_name && r.value)),
+    !!(
+      rows.some((r) => r.name && r.value) || c.scoped_samples?.some((r) => r.param_name && r.value)
+    ),
   )
   const busy = !!action.busy || profiles.loading || detail.loading
   const canProbe = !!id && unchanged && !blocked.length && !profiles.error && !busy && !missingModel
@@ -304,6 +337,7 @@ export function ProjectEditor({ id }: { id?: string }) {
       'name',
       'version_ref',
       'source_dir',
+      'manual_api_doc_path',
       'requirements_path',
       'contract_rules_path',
       'arch_doc_path',
@@ -319,11 +353,22 @@ export function ProjectEditor({ id }: { id?: string }) {
         message: text,
       })
     else if (
-      ['UNSAFE_PATH_OR_SSRF_BLOCKED', 'STRICT_OFFLINE_CONFLICT', 'PROJECT_POLICY_VIOLATION'].includes(
-        e.problem.code,
-      )
+      [
+        'UNSAFE_PATH_OR_SSRF_BLOCKED',
+        'STRICT_OFFLINE_CONFLICT',
+        'PROJECT_POLICY_VIOLATION',
+      ].includes(e.problem.code)
     )
-      locate({ step: 1, field: c.mode === 'blackbox' ? 'openapi_ref' : 'source_dir', message: text })
+      locate({
+        step: 1,
+        field:
+          c.manual_api_doc_path !== original?.manual_api_doc_path
+            ? 'manual_api_doc_path'
+            : c.mode === 'blackbox'
+              ? 'openapi_ref'
+              : 'source_dir',
+        message: text,
+      })
   }
   function save() {
     if (issues.length) {
@@ -344,7 +389,12 @@ export function ProjectEditor({ id }: { id?: string }) {
         setSaved(true)
         detail.refresh()
       },
-      locateError,
+      (e) => {
+        if (!(e instanceof ApiError) || e.status >= 500 || e.status === 409) {
+          if (id) detail.refresh()
+          else setReconcile(true)
+        } else locateError(e)
+      },
     )
   }
   function probe(source: ProbeSource | 'service') {
@@ -375,7 +425,9 @@ export function ProjectEditor({ id }: { id?: string }) {
       <Title
         title={id ? '项目设置' : '新建项目'}
         subtitle={
-          id ? '当前配置用于新批次，已有批次保留冻结输入。' : '先建立项目，再探测服务和绑定角色凭证。'
+          id
+            ? '当前配置用于新批次，已有批次保留冻结输入。'
+            : '先建立项目，再探测服务和绑定角色凭证。'
         }
       >
         <a className="btn" href="#/">
@@ -421,7 +473,23 @@ export function ProjectEditor({ id }: { id?: string }) {
               }}
             />
           ) : (
-            <Policy c={c} change={change} profiles={models} open={() => setManage(true)} />
+            <>
+              <Policy c={c} change={change} profiles={models} open={() => setManage(true)} />
+              {id ? (
+                <a
+                  className="btn"
+                  href={'#/models/' + id}
+                  onClick={(e) => {
+                    if (!unchanged && !confirm('未保存的更改将丢失，继续配置项目路由？'))
+                      e.preventDefault()
+                  }}
+                >
+                  按节点模型路由 · {id}
+                </a>
+              ) : (
+                <p>先创建项目，再配置四节点模型路由。</p>
+              )}
+            </>
           )}
           {blocked.length > 0 && (
             <Notice>
@@ -432,15 +500,56 @@ export function ProjectEditor({ id }: { id?: string }) {
                 <div className="row">
                   <button onClick={fix}>应用修正</button>
                   {blocked.some((i) => i.field === 'ai_profile_id') && (
-                    <button onClick={() => setManage(true)}>管理模型</button>
+                    <>
+                      <button
+                        onClick={() =>
+                          change({ ai_provider_mode: 'disabled', ai_profile_id: null })
+                        }
+                      >
+                        切换纯规则
+                      </button>
+                      <button onClick={() => setManage(true)}>管理模型</button>
+                    </>
                   )}
                 </div>
               </div>
             </Notice>
           )}
           <Notice>{action.error}</Notice>
+          {reconcile && (
+            <Notice tone="missing">
+              创建结果未确认，请先核对已存在项目。
+              <button
+                onClick={() =>
+                  action.run('verify', async (live) => {
+                    const projects = await collect(api.projects, new AbortController().signal)
+                    if (!live()) return
+                    const same = projects.filter(
+                      (p) => p.name === c.name && p.version_ref === c.version_ref,
+                    )
+                    setReconcile(false)
+                    if (!same.length) {
+                      action.setError('未查到同名同版本项目，请核对草稿再保存。')
+                    } else
+                      action.setError(
+                        '已有同名同版本项目 ' +
+                          same.map((p) => p.project_id).join('、') +
+                          '，请返回总览核对。',
+                      )
+                  })
+                }
+              >
+                查询项目
+              </button>
+              <a href="#/" className="btn">
+                返回总览
+              </a>
+            </Notice>
+          )}
           {saved && <Notice tone="pass">项目已保存。</Notice>}
-          {action.busy && <p role="status">{action.busy === 'probe' ? '正在探测…' : '正在保存…'}</p>}
+          {action.busy && (
+            <p role="status">{action.busy === 'probe' ? '正在探测…' : '正在保存…'}</p>
+          )}
           <div className="between border-t pt-4">
             <button disabled={!step} onClick={() => setStep(step - 1)}>
               上一步
@@ -459,7 +568,7 @@ export function ProjectEditor({ id }: { id?: string }) {
               ) : (
                 <button
                   className="primary"
-                  disabled={!!blocked.length || !!profiles.error}
+                  disabled={reconcile || !!blocked.length || !!profiles.error}
                   onClick={save}
                 >
                   {id ? '保存配置' : '创建项目'}
