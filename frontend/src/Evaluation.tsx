@@ -12,10 +12,17 @@ import {
   metricKeys,
   m2Metrics,
   m2MetricKeys,
+  m3Metrics,
+  m3MetricKeys,
   cohort,
   canCompare,
   displayMetric,
   displayM2Metric,
+  displayM3Metric,
+  displayCalls,
+  displayTokens,
+  displayTokensPerExtra,
+  displayM3StageDurations,
 } from './evaluation.ts'
 import { batchLink, focusField, Notice, Skeleton, Title, useLoad, useAction } from './ui.tsx'
 import { Pager } from './BatchUI.tsx'
@@ -52,6 +59,37 @@ function Details({ run: r }: { run: Run }) {
           </div>
         </>
       )}
+      {r.m3_metrics && (
+        <>
+          <h3 className="mt-3">M3 全量专项指标（无综合分）</h3>
+          <div className="fields mt-2">
+            {m3MetricKeys.map((k) => (
+              <div key={k}>
+                {m3Metrics[k]} · <code>{displayM3Metric(r, k)}</code>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+      {r.cost_comparison && (
+        <>
+          <h3 className="mt-3">Token 与调用成本</h3>
+          <div className="fields mt-2">
+            <div>
+              AI 总调用 / 交叉复核调用 · <code>{displayCalls(r)}</code>
+            </div>
+            <div>
+              总 Token（Prompt + Completion） · <code>{displayTokens(r)}</code>
+            </div>
+            <div>
+              每增补有效发现消耗 Token · <code>{displayTokensPerExtra(r)}</code>
+            </div>
+            <div>
+              阶段耗时（分层 / 交叉 / E2E） · <code>{displayM3StageDurations(r)}</code>
+            </div>
+          </div>
+        </>
+      )}
       <p className="mt-3">安全专项 · {security(r)}</p>
       {details ? <pre>{JSON.stringify(details, null, 2)}</pre> : <small>暂无专项明细</small>}
       <h3 className="mt-3">各阶段耗时</h3>
@@ -74,7 +112,7 @@ function Matrix({ picks, remove }: { picks: Picks; remove: (mode: Experiment) =>
     <section className="stack">
       <h2>共同集消融对照</h2>
       <p>
-        静态档独立展示全量指标。E0 → E1 → E1b → E2 → E3
+        静态档独立展示全量指标。E0 → E1 → E1b → E2 → E3 → E4
         仅展示同口径的共同集指标（锁定 M1a 7 项共同检查点，无综合分）。未返回的指标不补算。
       </p>
       <div className="tablewrap">
@@ -121,16 +159,17 @@ function Matrix({ picks, remove }: { picks: Picks; remove: (mode: Experiment) =>
   )
 }
 function M2Matrix({ picks, remove }: { picks: Picks; remove: (mode: Experiment) => void }) {
-  const hasM2 = !!(picks.E2 || picks.E3)
+  const m2Cols = ['E2', 'E3', 'E4'] as const
+  const hasM2 = !!(picks.E2 || picks.E3 || picks.E4)
   return (
     <section className="stack" aria-label="M2 跨文件与断链专项对照">
-      <h2>M2 跨文件与断链专项对照（E2 纯 RAG vs E3 GraphRAG）</h2>
+      <h2>M2 跨文件与断链专项对照（E2 vs E3 vs E4）</h2>
       <p>
         独立展示跨文件召回、断链识别精确率/召回率与范围外防误报抑制率（含分子/分母）。零分母统一标「不适用」，绝无综合健康分。
       </p>
       {!hasM2 ? (
         <div className="paper">
-          <p>勾选 E2 / E3 可比记录查看跨文件与断链对照。</p>
+          <p>勾选 E2 / E3 / E4 可比记录查看跨文件与断链对照。</p>
         </div>
       ) : (
         <div className="tablewrap">
@@ -138,9 +177,13 @@ function M2Matrix({ picks, remove }: { picks: Picks; remove: (mode: Experiment) 
             <thead>
               <tr>
                 <th>指标 · 分子 / 分母</th>
-                {(['E2', 'E3'] as const).map((m) => (
+                {m2Cols.map((m) => (
                   <th key={m}>
-                    {m === 'E2' ? 'E2（Code RAG）' : 'E3（GraphRAG）'}
+                    {m === 'E2'
+                      ? 'E2（Code RAG）'
+                      : m === 'E3'
+                        ? 'E3（GraphRAG）'
+                        : 'E4（全量选项 C）'}
                     <div>
                       {picks[m] ? (
                         <button onClick={() => remove(m)} title="移除记录">
@@ -158,13 +201,99 @@ function M2Matrix({ picks, remove }: { picks: Picks; remove: (mode: Experiment) 
               {m2MetricKeys.map((k) => (
                 <tr key={k}>
                   <td>{m2Metrics[k]}</td>
-                  {(['E2', 'E3'] as const).map((m) => (
+                  {m2Cols.map((m) => (
                     <td key={m}>
                       <code>{picks[m] ? displayM2Metric(picks[m], k) : '—'}</code>
                     </td>
                   ))}
                 </tr>
               ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  )
+}
+function M3Matrix({ picks, remove }: { picks: Picks; remove: (mode: Experiment) => void }) {
+  const m3Cols = ['E3', 'E4'] as const
+  const hasE4 = !!picks.E4
+  return (
+    <section className="stack" aria-label="M3 全量专项与 Token 性价比对照">
+      <h2>M3 全量专项与 Token 性价比对照（E3 vs E4 · 零分母标「不适用」· 无综合分）</h2>
+      <p>
+        独立对照目标分层检出、Playwright E2E 缺陷捕获、多 Agent 交叉复核与真实 AI
+        调用/Token/分阶段耗时成本。零分母或缺失 Token 统一标「不适用」，绝无综合健康分。
+      </p>
+      {!hasE4 ? (
+        <div className="paper">
+          <p>勾选 E4 可比记录查看分层、E2E、交叉验证与 Token 性价比对照。</p>
+        </div>
+      ) : (
+        <div className="tablewrap">
+          <table>
+            <thead>
+              <tr>
+                <th>指标 · 分子 / 分母或实测值</th>
+                {m3Cols.map((m) => (
+                  <th key={m}>
+                    {m === 'E3' ? 'E3（无 M3 能力）' : 'E4（全量选项 C）'}
+                    <div>
+                      {picks[m] ? (
+                        <button onClick={() => remove(m)} title="移除记录">
+                          {picks[m]?.run_id} ×
+                        </button>
+                      ) : (
+                        '未选记录'
+                      )}
+                    </div>
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {m3MetricKeys.map((k) => (
+                <tr key={k}>
+                  <td>{m3Metrics[k]}</td>
+                  {m3Cols.map((m) => (
+                    <td key={m}>
+                      <code>{picks[m] ? displayM3Metric(picks[m], k) : '—'}</code>
+                    </td>
+                  ))}
+                </tr>
+              ))}
+              <tr>
+                <td>AI 总调用 / 交叉复核调用</td>
+                {m3Cols.map((m) => (
+                  <td key={m}>
+                    <code>{picks[m] ? displayCalls(picks[m]) : '—'}</code>
+                  </td>
+                ))}
+              </tr>
+              <tr>
+                <td>总 Token（Prompt + Completion）</td>
+                {m3Cols.map((m) => (
+                  <td key={m}>
+                    <code>{picks[m] ? displayTokens(picks[m]) : '—'}</code>
+                  </td>
+                ))}
+              </tr>
+              <tr>
+                <td>每增补有效发现消耗 Token</td>
+                {m3Cols.map((m) => (
+                  <td key={m}>
+                    <code>{picks[m] ? displayTokensPerExtra(picks[m]) : '—'}</code>
+                  </td>
+                ))}
+              </tr>
+              <tr>
+                <td>阶段耗时（分层 / 交叉 / E2E）</td>
+                {m3Cols.map((m) => (
+                  <td key={m}>
+                    <code>{picks[m] ? displayM3StageDurations(picks[m]) : '—'}</code>
+                  </td>
+                ))}
+              </tr>
             </tbody>
           </table>
         </div>
@@ -329,9 +458,11 @@ export function Evaluation() {
                   ? 'E2 = E1b + Code RAG（允许 BYOM 或受信 CLI）。'
                   : mode === 'E3'
                     ? 'E3 = E2 + 轻量 GraphRAG（允许 BYOM 或受信 CLI）。'
-                    : mode === 'E1'
-                      ? '仅 BYOM。'
-                      : '允许 BYOM 或受信 CLI。') +
+                    : mode === 'E4'
+                      ? 'E4 = E3 + 目标分层检查(CP-05) + Playwright 教学前端 E2E + 多 Agent 交叉复核（允许 BYOM 或受信 CLI）。'
+                      : mode === 'E1'
+                        ? '仅 BYOM。'
+                        : '允许 BYOM 或受信 CLI。') +
                 (offline ? '仅已声明纯本机的回环模型。' : '外发须逐批授权。') +
                 '接口验证须经人工确认。'}
         </p>
@@ -486,6 +617,7 @@ export function Evaluation() {
         <>
           <Matrix picks={picks} remove={remove} />
           <M2Matrix picks={picks} remove={remove} />
+          <M3Matrix picks={picks} remove={remove} />
         </>
       )}
     </div>

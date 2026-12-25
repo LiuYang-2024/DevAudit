@@ -4,7 +4,9 @@ import { useGate, useSubmission, type Context } from './BatchUI.tsx'
 import { batchLink, focusField, Icon, Modal, Notice, Skeleton, useAction, useLoad } from './ui.tsx'
 import { aligned, canEdit, exportReason, saveFile } from './batchState.ts'
 import {
+  e2eScope,
   fuzzScope,
+  validE2E,
   validFuzz,
   FieldError,
   initialDraft,
@@ -22,6 +24,8 @@ import type { Plan } from './types.ts'
 interface DraftSnapshot {
   plan: Plan
   fuzz: boolean
+  e2eEnabled: boolean
+  e2eProbeIds: string[]
   draft: Draft[]
 }
 function differences(old: DraftSnapshot, next: Plan) {
@@ -123,6 +127,20 @@ function PlanLoader(ctx: Context) {
             上次草稿的只读边界检测为{previous.fuzz ? '开启' : '关闭'}，请核对当前计划。
           </Notice>
         )}
+        {previous &&
+          (previous.e2eEnabled !== !!plan.e2e?.enabled ||
+            JSON.stringify([...previous.e2eProbeIds].sort()) !==
+              JSON.stringify(
+                (plan.e2e?.probes.filter((pr) => pr.selected).map((pr) => pr.probe_id) ?? []).sort(),
+              )) && (
+            <Notice tone="review">
+              上次草稿的 Playwright E2E 探测为
+              {previous.e2eEnabled
+                ? '开启（' + previous.e2eProbeIds.length + ' 项探针）'
+                : '关闭'}
+              ，请核对当前计划。
+            </Notice>
+          )}
         {!!delta.length && (
           <details>
             <summary>对照上次草稿与当前计划 · {delta.length} 项差异（未自动合并）</summary>
@@ -136,8 +154,8 @@ function PlanLoader(ctx: Context) {
         runIntent={runIntent}
         {...ctx}
         plan={plan}
-        remember={(draft, fuzz = false) => {
-          last.current = draft ? { plan, draft, fuzz } : undefined
+        remember={(draft, fuzz = false, e2eEnabled = false, e2eProbeIds = []) => {
+          last.current = draft ? { plan, draft, fuzz, e2eEnabled, e2eProbeIds } : undefined
         }}
         inform={setMessage}
       />
@@ -148,7 +166,7 @@ type Props = Context & {
   plan: Plan
   saveIntent: Intent
   runIntent: Intent
-  remember: (d?: Draft[], fuzz?: boolean) => void
+  remember: (d?: Draft[], fuzz?: boolean, e2eEnabled?: boolean, e2eProbeIds?: string[]) => void
   inform: (message: string) => void
 }
 function Editor({
@@ -169,7 +187,13 @@ function Editor({
   const [index, select] = useState(0)
   const [fuzz, setFuzz] = useState(!!p.fuzz?.enabled)
   const [confirmFuzz, setConfirmFuzz] = useState(false)
+  const [e2eEnabled, setE2EEnabled] = useState(() => !!(p.e2e?.available && p.e2e?.enabled))
+  const [e2eProbeIds, setE2EProbeIds] = useState<string[]>(
+    () => p.e2e?.probes.filter((pr) => pr.selected).map((pr) => pr.probe_id) ?? [],
+  )
+  const [confirmE2E, setConfirmE2E] = useState(false)
   const scope = fuzzScope(b, p, draft)
+  const e2eInfo = e2eScope(b, p)
   const [approve, setApprove] = useState(false)
   const [modal, show] = useState(false)
   const [confirmed, confirm] = useState(false)
@@ -184,22 +208,46 @@ function Editor({
   const mutating = selected.filter(writes)
   const missing = cases.filter((c, i) => paramState(c, draft[i]) === 'missing')
   const noExport = exportReason(b, p, dirty || approve)
-  const dynamic = !gate.invalid && resumeBody(b, p, false, true, fuzz)
+  const savedE2EEnabled = !!p.e2e?.enabled
+  const dynamic = !gate.invalid && resumeBody(b, p, false, true, fuzz, savedE2EEnabled)
   function reset() {
     setConfirmFuzz(false)
+    setConfirmE2E(false)
     setApprove(false)
     show(false)
     confirm(false)
   }
-  function edit(next: Draft[], enabled = fuzz) {
+  function edit(
+    next: Draft[],
+    enabled = fuzz,
+    nextE2E = e2eEnabled,
+    nextE2EIds = e2eProbeIds,
+  ) {
     setDraft(next)
     const nextFuzz = enabled && !fuzzScope(b, p, next).reason
     setFuzz(nextFuzz)
-    remember(next, nextFuzz)
+    const cleanE2E = nextE2E && !e2eInfo.reason
+    setE2EEnabled(cleanE2E)
+    setE2EProbeIds(nextE2EIds)
+    remember(next, nextFuzz, cleanE2E, nextE2EIds)
     markDirty(true)
     reset()
     inform('')
     action.setError('')
+  }
+  function toggleE2E(checked: boolean) {
+    if (!p.e2e) return
+    const safeProbes = p.e2e.probes
+      .filter((pr) => !pr.is_mutating && !(b.environment === 'prod' && pr.kind === 'login_check'))
+      .map((pr) => pr.probe_id)
+    const nextIds = checked ? (e2eProbeIds.length ? e2eProbeIds : safeProbes) : []
+    edit(draft, fuzz, checked && nextIds.length > 0, nextIds)
+  }
+  function toggleE2EProbe(probeId: string, checked: boolean) {
+    const nextIds = checked
+      ? Array.from(new Set([...e2eProbeIds, probeId]))
+      : e2eProbeIds.filter((id) => id !== probeId)
+    edit(draft, fuzz, nextIds.length > 0, nextIds)
   }
   function open(i: number, field?: string) {
     select(i)
@@ -207,10 +255,12 @@ function Editor({
   }
   function failed(error: unknown) {
     reset()
-    if (error instanceof ApiError && error.status === 400) focusField('fuzz')
+    if (error instanceof ApiError && error.status === 400) {
+      focusField(error.problem.message.toLowerCase().includes('e2e') ? 'e2e-enabled' : 'fuzz')
+    }
     const code = error instanceof ApiError ? error.problem.code : ''
     if (!(error instanceof ApiError) || error.status >= 500 || error.status === 409) {
-      remember(draft, fuzz)
+      remember(draft, fuzz, e2eEnabled, e2eProbeIds)
       inform(
         code === 'PLAN_MODIFIED' || code === 'BATCH_VERSION_CONFLICT'
           ? '计划已更新，请重新核对。未自动提交。'
@@ -225,7 +275,7 @@ function Editor({
     if (!editable) return
     let body: ReturnType<typeof planInput>
     try {
-      body = planInput(b, p, draft, approve, fuzz)
+      body = planInput(b, p, draft, approve, fuzz, e2eEnabled, e2eProbeIds)
     } catch (e) {
       if (e instanceof FieldError) open(e.index, e.field)
       action.setError((e as Error).message)
@@ -246,7 +296,7 @@ function Editor({
   }
   function run(staticOnly: boolean) {
     if (!editable || dirty || approve || (!staticOnly && gate.invalid)) return
-    const body = resumeBody(b, p, staticOnly, confirmed, confirmFuzz)
+    const body = resumeBody(b, p, staticOnly, confirmed, confirmFuzz, confirmE2E)
     if (!body) return
     reset()
     action.run(
@@ -340,6 +390,123 @@ function Editor({
           </div>
         </details>
       </div>
+      <section className="plan-info" aria-label="Playwright 前端页面 E2E 探测">
+        <div className="between">
+          <div className="row">
+            <strong>Playwright 前端页面 E2E 探测（AC-22）</strong>
+            {p.e2e ? (
+              p.e2e.available ? (
+                <span className="badge pass">就绪 · Chromium</span>
+              ) : (
+                <span className="badge">未安装 · 已优雅降级，不阻断 API 测试</span>
+              )
+            ) : (
+              <span className="badge">未配置</span>
+            )}
+            {p.e2e?.target_url && <code>目标 · {p.e2e.target_url}</code>}
+          </div>
+          {p.e2e?.e2e_digest && <small>E2E 摘要 · {p.e2e.e2e_digest.slice(0, 12)}…</small>}
+        </div>
+        {!p.e2e ? (
+          <small>本批未配置前端 E2E 探测。</small>
+        ) : !p.e2e.available ? (
+          <div className="notice">
+            <div>
+              {p.e2e.reason || '未检测到 playwright 或 Chromium 内核，已自动跳过 E2E。'}
+            </div>
+            <small>
+              如需启用请执行：
+              <code>pip install &apos;devaudit[e2e]&apos; &amp;&amp; playwright install chromium</code>
+              （不影响既有 API 用例保存与执行）。
+            </small>
+          </div>
+        ) : !p.e2e.probes.length ? (
+          <small>本批未配置前端 E2E 探测（0 条候选探针）。</small>
+        ) : (
+          <>
+            <label className="check">
+              <input
+                type="checkbox"
+                id="e2e-enabled"
+                checked={e2eEnabled}
+                disabled={!editable || !!e2eInfo.reason}
+                onChange={(e) => toggleE2E(e.target.checked)}
+              />
+              启用本批 Playwright E2E 探测（勾选变更将更新计划摘要，需重新确认）
+              {dirty && <span className="badge missing">未保存</span>}
+            </label>
+            {!dirty && !validE2E(b, p) && (
+              <Notice>已保存的 E2E 探测范围不合规，动态执行已锁定。请重读或关闭后保存。</Notice>
+            )}
+            <div className="tablewrap max-h-56">
+              <table className="compact">
+                <thead>
+                  <tr>
+                    <th>选</th>
+                    <th>探针类型</th>
+                    <th>页面路径</th>
+                    <th>角色</th>
+                    <th>写风险</th>
+                    <th>说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {p.e2e.probes.map((pr) => {
+                    const checked = e2eEnabled && e2eProbeIds.includes(pr.probe_id)
+                    const prodLogin = b.environment === 'prod' && pr.kind === 'login_check'
+                    const probeDisabled = !editable || pr.is_mutating || prodLogin
+                    return (
+                      <tr key={pr.probe_id}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            aria-label={'选择 E2E 探针 ' + pr.probe_id}
+                            checked={checked}
+                            disabled={probeDisabled}
+                            onChange={(e) => toggleE2EProbe(pr.probe_id, e.target.checked)}
+                          />
+                        </td>
+                        <td>
+                          <span className={'badge ' + (pr.kind === 'login_check' ? 'review' : '')}>
+                            {pr.kind === 'login_check' ? '受控登录主流程' : '只读页面渲染'}
+                          </span>
+                        </td>
+                        <td>
+                          <code>{pr.path}</code>
+                        </td>
+                        <td>{pr.role}</td>
+                        <td>
+                          <span className={'badge ' + (pr.is_mutating ? 'fail' : 'pass')}>
+                            {pr.is_mutating ? '写风险 · 禁止' : '无写'}
+                          </span>
+                        </td>
+                        <td>
+                          {pr.label}
+                          {prodLogin && <small> · prod 环境禁止登录表单提交</small>}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <small>安全声明：上下文全路由拦截非同源与云元数据地址；绝不执行外部注入脚本。</small>
+            {!readOnly && savedE2EEnabled && !dirty && (
+              <label className="check">
+                <input
+                  type="checkbox"
+                  id="confirm-e2e"
+                  checked={confirmE2E}
+                  disabled={!editable}
+                  onChange={(e) => setConfirmE2E(e.target.checked)}
+                />
+                确认包含 E2E 探测（已保存{' '}
+                {p.e2e.probes.filter((pr) => pr.selected).length} 项探针，零写探针）
+              </label>
+            )}
+          </>
+        )}
+      </section>
       <div className="split plan-split">
         <section className="list-side" aria-label="用例与角色">
           <div className="tools">
@@ -422,7 +589,7 @@ function Editor({
         <Notice>{action.error}</Notice>
         <div className="between">
           <small>{noExport || '仅导出已批准、参数齐备的只读交集，凭证使用环境变量占位符。'}</small>
-          {!readOnly && !!cases.length && (
+          {!readOnly && (!!cases.length || !!p.e2e?.probes.length) && (
             <div className="row">
               <label className="check">
                 <input
@@ -456,7 +623,7 @@ function Editor({
                 className="primary"
                 disabled={!editable || dirty || approve || !dynamic}
                 onClick={() => {
-                  if (mutating.length || fuzz) {
+                  if (mutating.length || fuzz || (savedE2EEnabled && !confirmE2E)) {
                     confirm(false)
                     show(true)
                   } else run(false)
@@ -483,6 +650,19 @@ function Editor({
                 />
                 确认执行 Schemathesis 已保存只读范围 · {p.fuzz?.case_ids.length} 个用例，最多{' '}
                 {p.fuzz?.max_requests} 次额外请求
+              </label>
+            )}
+            {savedE2EEnabled && (
+              <label className="check">
+                <input
+                  id="modal-confirm-e2e"
+                  type="checkbox"
+                  checked={confirmE2E}
+                  onChange={(e) => setConfirmE2E(e.target.checked)}
+                />
+                确认包含 E2E 探测 · 已保存{' '}
+                {p.e2e?.probes.filter((pr) => pr.selected).length ?? 0}{' '}
+                项只读/受控登录探针（零写探针）
               </label>
             )}
             {!!mutating.length && (
@@ -512,7 +692,11 @@ function Editor({
               <button onClick={reset}>取消</button>
               <button
                 className="primary"
-                disabled={(!!mutating.length && !confirmed) || (fuzz && !confirmFuzz)}
+                disabled={
+                  (!!mutating.length && !confirmed) ||
+                  (fuzz && !confirmFuzz) ||
+                  (savedE2EEnabled && !confirmE2E)
+                }
                 onClick={() => run(false)}
               >
                 执行接口验证

@@ -1572,9 +1572,8 @@ test('M2-D2 识别 code_chunk 分类与 embedding 接收方披露，改用确定
 // =========================================================================
 // 5. P8 Evaluation E2/E3 & m2_metrics
 // =========================================================================
-test('M2-P8 六档 E0-static..E3（无 E4），E2/E3 模型准入、共同集可比与 m2_metrics 零分母不适用', async (t) => {
-  assert.deepEqual(experiments, ['E0-static', 'E0', 'E1', 'E1b', 'E2', 'E3'])
-  assert.equal(experiments.includes('E4' as never), false)
+test('M2-P8 含 E0-static..E3 档位，E2/E3 模型准入、共同集可比与 m2_metrics 零分母不适用', async (t) => {
+  assert.deepEqual(experiments.slice(0, 6), ['E0-static', 'E0', 'E1', 'E1b', 'E2', 'E3'])
 
   // E2/E3 支持 BYOM 和受信 CLI，严格离线仅允许本机回环 BYOM
   assert.ok(runInput('E2', false, 'm_cli', [cliProfile, localEmb]))

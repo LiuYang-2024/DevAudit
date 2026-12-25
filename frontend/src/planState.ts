@@ -121,14 +121,72 @@ export function validFuzz(b: Batch, p: Plan) {
     new Set(ids).size === ids.length
   )
 }
+export function e2eScope(b: Batch, p: Plan) {
+  const e = p.e2e
+  if (!e) {
+    return {
+      available: false,
+      targetUrl: null as string | null,
+      probes: [] as NonNullable<Plan['e2e']>['probes'],
+      reason: '本批未配置前端 E2E 探测',
+    }
+  }
+  const reason =
+    b.mode === 'static_only'
+      ? '纯静态批次不可用'
+      : !e.available
+        ? e.reason || '未检测到 playwright 或 Chromium 内核，已自动跳过 E2E。'
+        : !e.probes.length
+          ? '本批未配置前端 E2E 探测'
+          : ''
+  return {
+    available: e.available && b.mode !== 'static_only',
+    targetUrl: e.target_url ?? b.target_base_url,
+    probes: e.probes,
+    reason,
+  }
+}
+export function validE2E(b: Batch, p: Plan) {
+  if (!p.e2e?.enabled) return true
+  const scope = e2eScope(b, p)
+  if (scope.reason) return false
+  const selected = p.e2e.probes.filter((pr) => pr.selected)
+  if (!selected.length) return false
+  if (selected.some((pr) => pr.is_mutating)) return false
+  if (b.environment === 'prod' && selected.some((pr) => pr.kind === 'login_check')) return false
+  return true
+}
 export function planInput(
   b: Batch,
   p: Plan,
   drafts: Draft[],
   confirm: boolean,
   fuzzEnabled = false,
+  e2eEnabled = false,
+  e2eProbeIds?: string[],
 ): PlanInput {
   if (fuzzEnabled && fuzzScope(b, p, drafts).reason) throw Error(fuzzScope(b, p, drafts).reason)
+  let cleanE2EIds: string[] | undefined
+  if (p.e2e) {
+    const scope = e2eScope(b, p)
+    const ids =
+      e2eProbeIds ?? p.e2e.probes.filter((pr) => pr.selected).map((pr) => pr.probe_id)
+    if (e2eEnabled) {
+      if (scope.reason) throw Error(scope.reason)
+      if (!ids.length) throw Error('启用 E2E 探测请至少勾选 1 个探针。')
+      if (new Set(ids).size !== ids.length) throw Error('E2E 探针列表存在重复项。')
+      for (const pid of ids) {
+        const probe = p.e2e.probes.find((pr) => pr.probe_id === pid)
+        if (!probe) throw Error('存在未知的 E2E 探针：' + pid)
+        if (probe.is_mutating) throw Error('E2E 探测禁止包含写探针：' + pid)
+        if (b.environment === 'prod' && probe.kind === 'login_check')
+          throw Error('生产环境禁止勾选受控登录主流程探针。')
+      }
+      cleanE2EIds = ids
+    } else {
+      cleanE2EIds = []
+    }
+  }
   if (
     !canEdit(b) ||
     p.batch_id !== b.batch_id ||
@@ -158,6 +216,7 @@ export function planInput(
   })
   return {
     ...(p.fuzz ? { fuzz_enabled: fuzzEnabled } : {}),
+    ...(p.e2e ? { e2e_enabled: e2eEnabled, e2e_probe_ids: cleanE2EIds ?? [] } : {}),
     expected_plan_revision: p.plan_revision,
     cases,
     confirm_readonly_export: confirm,
@@ -178,6 +237,7 @@ export function resumeBody(
   staticOnly: boolean,
   confirmed: boolean,
   confirmFuzz = false,
+  confirmE2E = false,
 ): Resume | null {
   if (!canEdit(b)) return null
   if (staticOnly) return { action: 'static_only_report', expected_version: b.version }
@@ -185,13 +245,15 @@ export function resumeBody(
   const mutating = selected.some(writes)
   if (
     confirmFuzz !== !!p.fuzz?.enabled ||
+    confirmE2E !== !!p.e2e?.enabled ||
     !validFuzz(b, p) ||
+    !validE2E(b, p) ||
     !b.target_base_url ||
     p.batch_id !== b.batch_id ||
     p.version !== b.version ||
     p.plan_revision !== b.plan_revision ||
     p.plan_digest !== b.plan_digest ||
-    !selected.length ||
+    (!selected.length && !p.e2e?.enabled) ||
     selected.some((c) => prohibited(b, c) || c.param_state === 'missing') ||
     (mutating && !confirmed)
   )
@@ -202,6 +264,7 @@ export function resumeBody(
     expected_plan_revision: p.plan_revision,
     plan_digest: p.plan_digest,
     ...(p.fuzz ? { confirm_fuzz: confirmFuzz } : {}),
+    ...(p.e2e ? { confirm_e2e: confirmE2E } : {}),
     confirm_mutating: mutating && confirmed,
   }
 }

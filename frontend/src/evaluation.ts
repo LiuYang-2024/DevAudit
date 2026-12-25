@@ -1,15 +1,15 @@
-import type { Experiment, Run, RunInput, Profile, Metric, M2Metric } from './types.ts'
+import type { Experiment, Run, RunInput, Profile, Metric, M2Metric, M3Metric } from './types.ts'
 import { compatible } from './domain.ts'
 
-export const experiments: Experiment[] = ['E0-static', 'E0', 'E1', 'E1b', 'E2', 'E3']
+export const experiments: Experiment[] = ['E0-static', 'E0', 'E1', 'E1b', 'E2', 'E3', 'E4']
 export const usesModel = (mode: Experiment) =>
-  mode === 'E1' || mode === 'E1b' || mode === 'E2' || mode === 'E3'
+  mode === 'E1' || mode === 'E1b' || mode === 'E2' || mode === 'E3' || mode === 'E4'
 export function allowed(mode: Experiment, model: Profile, offline: boolean) {
   return (
     usesModel(mode) &&
     compatible(model, offline) &&
     (model.provider_mode === 'byom_api' ||
-      ((mode === 'E1b' || mode === 'E2' || mode === 'E3') &&
+      ((mode === 'E1b' || mode === 'E2' || mode === 'E3' || mode === 'E4') &&
         model.provider_mode === 'local_cli_agent'))
   )
 }
@@ -68,6 +68,57 @@ export function displayM2Metric(run: Run, key: M2Metric) {
   if (value === undefined || !Number.isFinite(value)) return '暂无数据'
   return (value * 100).toFixed(2) + '%' + unit
 }
+export const m3Metrics: Record<M3Metric, string> = {
+  layer_violation_recall: '分层缺陷检出率 (CP-05)',
+  e2e_defect_capture_rate: 'E2E 缺陷捕获率 (CP-M3-01)',
+  cross_verify_conflict_recall: '交叉复核冲突检出率 (CP-M3-02)',
+  cross_verify_cap_compliance_rate: '交叉复核封顶合规率',
+}
+export const m3MetricKeys = Object.keys(m3Metrics) as M3Metric[]
+export function displayM3Metric(run: Run, key: M3Metric) {
+  const source = run.m3_metrics
+  const part = run.m3_breakdown?.[key]
+  const unit = part ? ' (' + part.numerator + '/' + part.denominator + ')' : ''
+  if (!source) return '不适用' + unit
+  const value = source[key]
+  if (part?.denominator === 0 || value === null) return '不适用' + unit
+  if (value === undefined || !Number.isFinite(value)) return '不适用' + unit
+  return (value * 100).toFixed(2) + '%' + unit
+}
+export function displayCalls(run: Run) {
+  const c = run.cost_comparison
+  if (!c || c.total_ai_calls == null || !Number.isFinite(c.total_ai_calls)) return '不适用'
+  const cv =
+    c.cross_verify_calls != null && Number.isFinite(c.cross_verify_calls)
+      ? c.cross_verify_calls
+      : 0
+  return c.total_ai_calls + ' 次 / ' + cv + ' 次'
+}
+export function displayTokens(run: Run) {
+  const c = run.cost_comparison
+  if (
+    !c ||
+    c.token_source === 'unavailable' ||
+    c.total_tokens == null ||
+    !Number.isFinite(c.total_tokens)
+  )
+    return '不适用'
+  const p = c.prompt_tokens != null && Number.isFinite(c.prompt_tokens) ? c.prompt_tokens : '—'
+  const comp =
+    c.completion_tokens != null && Number.isFinite(c.completion_tokens) ? c.completion_tokens : '—'
+  return c.total_tokens.toLocaleString('en-US') + '（' + p + ' + ' + comp + '）'
+}
+export function displayTokensPerExtra(run: Run) {
+  const v = run.cost_comparison?.tokens_per_extra_finding
+  if (v == null || !Number.isFinite(v)) return '不适用'
+  return v.toFixed(1)
+}
+export function displayM3StageDurations(run: Run) {
+  const d = run.stage_durations_ms ?? run.metrics?.stage_durations_ms
+  const fmt = (k: string) =>
+    d && typeof d[k] === 'number' && Number.isFinite(d[k]) ? d[k] + ' ms' : '—'
+  return fmt('linter_ms') + ' / ' + fmt('cross_verify_ms') + ' / ' + fmt('e2e_ms')
+}
 export function runScope(run: Run) {
   const s = run.experiment_snapshot_json
   return s.scope ?? s.execution_scope ?? null
@@ -100,7 +151,7 @@ export function canCompare(picks: Partial<Record<Experiment, Run>>, run: Run) {
     )
       return false
   }
-  const ref = picks.E0 ?? picks.E1 ?? picks.E1b ?? picks.E2 ?? picks.E3
+  const ref = picks.E0 ?? picks.E1 ?? picks.E1b ?? picks.E2 ?? picks.E3 ?? picks.E4
   if (ref && run.experiment !== 'E0-static' && cohort(ref) !== cohort(run)) return false
   return true
 }

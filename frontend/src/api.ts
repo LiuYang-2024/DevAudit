@@ -233,6 +233,16 @@ export const api = {
     post<T.Batch>(batch(b) + '/resume', body, intent),
   downloadCases: async (b: string) =>
     (await request(batch(b) + '/test-cases/export', { accept: 'application/zip' })).blob(),
+  e2eArtifact: async (b: string, a: string, signal?: AbortSignal) => {
+    const response = await request(batch(b) + '/e2e-artifacts/' + id(a), {
+      accept: 'image/png',
+      signal,
+    })
+    const blob = await response.blob()
+    authSignal.throwIfAborted()
+    signal?.throwIfAborted()
+    return blob
+  },
   report: (b: string, signal?: AbortSignal) => json<T.Report>(batch(b) + '/report', { signal }),
   graph: (b: string, query: T.GraphQuery = {}, signal?: AbortSignal) => {
     const clean: T.GraphQuery = {}

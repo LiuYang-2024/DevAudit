@@ -11,6 +11,10 @@ import type {
   ContractProbe,
   ProbeSource,
   RetrievalConfig,
+  E2EConfig,
+  E2ELoginFlow,
+  E2ERoute,
+  CrossVerifyConfig,
   Routing,
 } from './types.ts'
 import {
@@ -26,12 +30,21 @@ import {
   modes,
   readonlyMethods,
   normalizeRetrieval,
+  normalizeE2E,
+  normalizeCrossVerify,
+  defaultE2ELoginFlow,
   supportsCodeRag,
+  supportsLinter,
+  supportsE2E,
+  supportsCrossVerify,
   type Issue,
   type SampleRow,
 } from './domain.ts'
 import {
+  crossVerifyConflict,
+  crossVerifyRoutePreview,
   embeddingConflict,
+  fallbackCrossVerifyRoutes,
   fallbackEmbeddingRoutes,
   retrievalModePreview,
   type EmbeddingConflict,
@@ -161,7 +174,9 @@ function Policy({
   projectId,
   routing,
   embConflict,
+  cvConflict,
   onFallbackEmbedding,
+  onFallbackCrossVerify,
   routingNotice,
   busy,
 }: {
@@ -172,7 +187,9 @@ function Policy({
   projectId?: string
   routing?: Routing
   embConflict: EmbeddingConflict | null
+  cvConflict: EmbeddingConflict | null
   onFallbackEmbedding: () => void
+  onFallbackCrossVerify: () => void
   routingNotice: string
   busy: boolean
 }) {
@@ -181,10 +198,44 @@ function Policy({
   const rc = normalizeRetrieval(c.retrieval_config)
   const canCodeRag = supportsCodeRag(c)
   const modePreview = retrievalModePreview(c, routing, profiles)
+  const canLinter = supportsLinter(c)
+  const canE2E = supportsE2E(c)
+  const canCrossVerify = supportsCrossVerify(c)
+  const e2e = normalizeE2E(c.e2e_config)
+  const cv = normalizeCrossVerify(c.cross_verify_config)
+  const cvRouteText = crossVerifyRoutePreview(c, routing, profiles)
+  const isProd = c.environment === 'prod'
   function updateRetrieval(patch: Partial<RetrievalConfig>) {
     change({
       retrieval_config: {
         ...rc,
+        ...patch,
+      },
+    })
+  }
+  function updateE2E(patch: Partial<E2EConfig>) {
+    change({
+      e2e_config: {
+        ...e2e,
+        timeout_sec: c.e2e_config?.timeout_sec ?? e2e.timeout_sec,
+        ...patch,
+      },
+    })
+  }
+  function updateRoute(i: number, patch: Partial<E2ERoute>) {
+    updateE2E({
+      routes: e2e.routes.map((r, j) => (j === i ? { ...r, ...patch } : r)),
+    })
+  }
+  function updateLoginFlow(patch: Partial<E2ELoginFlow>) {
+    const base = e2e.login_flow ?? defaultE2ELoginFlow
+    updateE2E({ login_flow: { ...base, ...patch } })
+  }
+  function updateCrossVerify(patch: Partial<CrossVerifyConfig>) {
+    change({
+      cross_verify_config: {
+        ...cv,
+        max_candidates: c.cross_verify_config?.max_candidates ?? cv.max_candidates,
         ...patch,
       },
     })
@@ -361,6 +412,300 @@ function Policy({
         <Notice tone="pass">{routingNotice}</Notice>
       </section>
       <hr />
+      <section className="stack" aria-label="架构分层、前端 E2E 与多 Agent 复核（M3）">
+        <div>
+          <h3>架构分层、前端 E2E 与多 Agent 复核（M3 · 默认全关，仅影响新批次）</h3>
+          <p>按需开启目标分层静态检查、Playwright 前端页面 E2E 与多 Agent 独立交叉复核。</p>
+        </div>
+        <label className="check">
+          <input
+            type="checkbox"
+            id="linter_enabled"
+            disabled={!canLinter}
+            checked={canLinter && !!c.linter_enabled}
+            onChange={(e) => change({ linter_enabled: e.target.checked })}
+          />
+          启用目标项目分层检查（AC-12 · 纯静态 AST，零目标代码执行）
+        </label>
+        <small>
+          {canLinter
+            ? '需在步骤 2 指定 .importlinter；与 DevAudit 自身门禁独立。'
+            : '黑盒或无源码目录不支持目标项目分层检查，请补充源码目录。'}
+        </small>
+        <label className="check">
+          <input
+            type="checkbox"
+            id="e2e_enabled"
+            disabled={!canE2E}
+            checked={canE2E && e2e.enabled}
+            onChange={(e) => updateE2E({ enabled: e.target.checked })}
+          />
+          启用 Playwright 前端页面 E2E 探测（AC-22 · 可选依赖组）
+        </label>
+        {!canE2E && <small>纯静态模式不支持 Playwright 前端 E2E 探测。</small>}
+        {canE2E && e2e.enabled && (
+          <div className="paper stack">
+            <div className="between">
+              <label className="check">
+                <input
+                  type="checkbox"
+                  id="e2e_capture_screenshots"
+                  checked={e2e.capture_screenshots}
+                  onChange={(e) => updateE2E({ capture_screenshots: e.target.checked })}
+                />
+                捕获脱敏视口截图（自动遮罩密码框）
+              </label>
+              <label>
+                超时（秒，5–60）
+                <input
+                  id="e2e_timeout_sec"
+                  type="number"
+                  min={5}
+                  max={60}
+                  step={1}
+                  value={c.e2e_config?.timeout_sec ?? e2e.timeout_sec}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    updateE2E({ timeout_sec: raw === '' ? 15 : Number(raw) })
+                  }}
+                />
+              </label>
+            </div>
+            <div className="between">
+              <strong>核心只读路由（最多 8 条）</strong>
+              <button
+                type="button"
+                id="e2e_add_route"
+                disabled={e2e.routes.length >= 8}
+                onClick={() =>
+                  updateE2E({
+                    routes: [
+                      ...e2e.routes,
+                      {
+                        path: '/',
+                        label: '',
+                        requires_auth: false,
+                        role: 'anonymous',
+                        expected_text: '',
+                      },
+                    ],
+                  })
+                }
+              >
+                ＋ 添加路由
+              </button>
+            </div>
+            {!e2e.routes.length ? (
+              <small id="e2e_routes">点击添加核心只读路由（例如 /ui/login、/ui/reports）。</small>
+            ) : (
+              <div className="stack" id="e2e_routes">
+                {e2e.routes.map((r, i) => (
+                  <div key={i} className="sample">
+                    <input
+                      id={'e2e_route_' + i}
+                      aria-label={'第 ' + (i + 1) + ' 条路由路径'}
+                      placeholder="/ui/reports"
+                      value={r.path}
+                      onChange={(e) => updateRoute(i, { path: e.target.value })}
+                    />
+                    <input
+                      aria-label={'第 ' + (i + 1) + ' 条路由标签'}
+                      placeholder="报表列表"
+                      value={r.label ?? ''}
+                      onChange={(e) => updateRoute(i, { label: e.target.value })}
+                    />
+                    <input
+                      aria-label={'第 ' + (i + 1) + ' 条路由角色'}
+                      placeholder="anonymous / normal_user"
+                      value={r.role ?? 'anonymous'}
+                      onChange={(e) => {
+                        const roleVal = e.target.value
+                        updateRoute(i, {
+                          role: roleVal,
+                          requires_auth: !!roleVal.trim() && roleVal.trim() !== 'anonymous',
+                        })
+                      }}
+                    />
+                    <input
+                      aria-label={'第 ' + (i + 1) + ' 条路由预期文本'}
+                      placeholder="预期可见文本"
+                      value={r.expected_text ?? ''}
+                      onChange={(e) => updateRoute(i, { expected_text: e.target.value })}
+                    />
+                    <button
+                      type="button"
+                      aria-label={'移除第 ' + (i + 1) + ' 条路由'}
+                      onClick={() =>
+                        updateE2E({ routes: e2e.routes.filter((_, j) => j !== i) })
+                      }
+                    >
+                      移除
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <label className="check">
+              <input
+                type="checkbox"
+                id="e2e_login_enabled"
+                disabled={isProd}
+                checked={!isProd && !!e2e.login_flow}
+                onChange={(e) =>
+                  updateE2E({ login_flow: e.target.checked ? { ...defaultE2ELoginFlow } : null })
+                }
+              />
+              包含受控登录主流程验证（prod 环境自动禁用 · 凭证仅读会话内存）
+            </label>
+            {isProd && <small>生产环境自动禁用受控登录表单提交。</small>}
+            {!isProd && e2e.login_flow && (
+              <div className="fields">
+                <label>
+                  登录路径 *
+                  <input
+                    id="e2e_login_path"
+                    placeholder="/ui/login"
+                    value={e2e.login_flow.login_path}
+                    onChange={(e) => updateLoginFlow({ login_path: e.target.value })}
+                  />
+                </label>
+                <label>
+                  展示账号（脱敏标识）
+                  <input
+                    id="e2e_account_label"
+                    placeholder="demo_normal"
+                    value={e2e.login_flow.account_label ?? ''}
+                    onChange={(e) => updateLoginFlow({ account_label: e.target.value })}
+                  />
+                </label>
+                <label>
+                  登录角色 *
+                  <input
+                    id="e2e_login_role"
+                    placeholder="normal_user"
+                    value={e2e.login_flow.role}
+                    onChange={(e) => updateLoginFlow({ role: e.target.value })}
+                  />
+                </label>
+                <label>
+                  账号框选择器 *
+                  <input
+                    id="e2e_username_selector"
+                    placeholder="#login-user"
+                    value={e2e.login_flow.username_selector}
+                    onChange={(e) => updateLoginFlow({ username_selector: e.target.value })}
+                  />
+                </label>
+                <label>
+                  密文框选择器 *
+                  <input
+                    id="e2e_pass_field_selector"
+                    placeholder="#login-pass"
+                    value={e2e.login_flow.pass_field_selector}
+                    onChange={(e) => updateLoginFlow({ pass_field_selector: e.target.value })}
+                  />
+                </label>
+                <label>
+                  提交按钮选择器 *
+                  <input
+                    id="e2e_submit_selector"
+                    placeholder="#login-submit"
+                    value={e2e.login_flow.submit_selector}
+                    onChange={(e) => updateLoginFlow({ submit_selector: e.target.value })}
+                  />
+                </label>
+                <label>
+                  登录成功前缀
+                  <input
+                    id="e2e_success_path_prefix"
+                    placeholder="/ui/reports"
+                    value={e2e.login_flow.success_path_prefix ?? ''}
+                    onChange={(e) => updateLoginFlow({ success_path_prefix: e.target.value })}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+        )}
+        <label className="check">
+          <input
+            type="checkbox"
+            id="cross_verify_enabled"
+            disabled={!canCrossVerify}
+            checked={canCrossVerify && cv.enabled}
+            onChange={(e) => updateCrossVerify({ enabled: e.target.checked })}
+          />
+          启用多 Agent 交叉验证（AC-18 · 独立盲审复核，严禁输出终裁）
+        </label>
+        {!canCrossVerify && (
+          <small>当前模型为纯规则（disabled），请先选择模型后再启用多 Agent 交叉验证。</small>
+        )}
+        <div className="fields">
+          <label className="check">
+            <input
+              type="checkbox"
+              id="cross_verify_independent_prompt"
+              disabled={!canCrossVerify || !cv.enabled}
+              checked={cv.independent_prompt}
+              onChange={(e) => updateCrossVerify({ independent_prompt: e.target.checked })}
+            />
+            使用独立反证复核提示词
+          </label>
+          <label>
+            候选上限（1–32）
+            <input
+              id="cross_verify_max_candidates"
+              type="number"
+              min={1}
+              max={32}
+              step={1}
+              disabled={!canCrossVerify || !cv.enabled}
+              value={c.cross_verify_config?.max_candidates ?? cv.max_candidates}
+              onChange={(e) => {
+                const raw = e.target.value
+                updateCrossVerify({ max_candidates: raw === '' ? 16 : Number(raw) })
+              }}
+            />
+          </label>
+        </div>
+        <div className="between">
+          <small>
+            当前 <code>cross_verify</code> 路由：<strong>{cvRouteText}</strong>
+          </small>
+          {projectId && (
+            <a className="btn" href={'#/models/' + projectId}>
+              配置节点路由 →
+            </a>
+          )}
+        </div>
+        <small>复核包提前冻结进 D2 隐私清单；未获单批授权外部出站为 0。</small>
+        {cvConflict && (
+          <Notice tone="fail">
+            <div className="stack">
+              <div>
+                严格离线已启用，但 <code>cross_verify</code> 节点当前绑定外部模型（
+                {cvConflict.label}）。请先回退继承本机主模型或前往修改节点路由。
+              </div>
+              <div className="row">
+                <button
+                  type="button"
+                  id="cross-verify-fallback"
+                  disabled={busy || !projectId || !routing}
+                  onClick={onFallbackCrossVerify}
+                >
+                  回退继承本机主模型
+                </button>
+                {projectId && (
+                  <a className="btn" href={'#/models/' + projectId}>
+                    前往配置节点路由 →
+                  </a>
+                )}
+              </div>
+            </div>
+          </Notice>
+        )}
+      </section>
+      <hr />
       <h3>核对输入</h3>
       <p>
         {c.name} · {c.version_ref} · {c.environment} · {modes[c.mode]}{' '}
@@ -418,9 +763,14 @@ export function ProjectEditor({ id }: { id?: string }) {
       setManage(false)
       setRoutingOverride(undefined)
       setRoutingNotice('')
-      setConfig((current) =>
-        current.auth_profiles?.length ? { ...current, auth_profiles: [] } : current,
-      )
+      setConfig((current) => {
+        if (!current.auth_profiles?.length && !current.e2e_config?.login_flow) return current
+        return {
+          ...current,
+          auth_profiles: [],
+          ...(current.e2e_config ? { e2e_config: { ...current.e2e_config, login_flow: null } } : {}),
+        }
+      })
     }
   }, [stopped])
   const models = profiles.data ?? []
@@ -431,6 +781,8 @@ export function ProjectEditor({ id }: { id?: string }) {
 
   const selected = models.find((m) => m.id === c.ai_profile_id)
   const embConflict = embeddingConflict(c, routing, models)
+  const cvConflict = crossVerifyConflict(c, routing, models)
+  const routingConflict = embConflict || cvConflict
   const blocked = conflicts(c, selected)
   const issues = validate(c, rows, models)
   const body = serialize(c, rows)
@@ -446,7 +798,13 @@ export function ProjectEditor({ id }: { id?: string }) {
   )
   const busy = !!action.busy || profiles.loading || detail.loading || stopped
   const canProbe =
-    !!id && unchanged && !blocked.length && !embConflict && !profiles.error && !busy && !missingModel
+    !!id &&
+    unchanged &&
+    !blocked.length &&
+    !routingConflict &&
+    !profiles.error &&
+    !busy &&
+    !missingModel
   function change(patch: Partial<Config>) {
     if ('openapi_ref' in patch || 'base_url' in patch || 'mode' in patch) {
       setContract(undefined)
@@ -457,13 +815,25 @@ export function ProjectEditor({ id }: { id?: string }) {
       if (!supportsCodeRag(next) && next.retrieval_config?.code_rag_enabled) {
         next.retrieval_config = { ...next.retrieval_config, code_rag_enabled: false }
       }
+      if (!supportsLinter(next) && next.linter_enabled) {
+        next.linter_enabled = false
+      }
+      if (!supportsE2E(next) && next.e2e_config?.enabled) {
+        next.e2e_config = { ...next.e2e_config, enabled: false }
+      }
+      if (next.environment === 'prod' && next.e2e_config?.login_flow) {
+        next.e2e_config = { ...next.e2e_config, login_flow: null }
+      }
+      if (!supportsCrossVerify(next) && next.cross_verify_config?.enabled) {
+        next.cross_verify_config = { ...next.cross_verify_config, enabled: false }
+      }
       return next
     })
     setSaved(false)
     setRoutingNotice('')
     action.setError('')
   }
-  function fallbackEmbedding() {
+  function fallbackRoute(node: 'embedding' | 'cross_verify') {
     if (!id || !routing || busy) return
     const projectId = id
     const currentRouting = routing
@@ -473,11 +843,18 @@ export function ProjectEditor({ id }: { id?: string }) {
         const nextRouting = await api.saveRouting({
           project_id: projectId,
           expected_revision: currentRouting.revision,
-          routes: fallbackEmbeddingRoutes(currentRouting),
+          routes:
+            node === 'embedding'
+              ? fallbackEmbeddingRoutes(currentRouting)
+              : fallbackCrossVerifyRoutes(currentRouting),
         })
         if (!live() || authSignal.aborted || currentId.current !== projectId) return
         setRoutingOverride(nextRouting)
-        setRoutingNotice('已解除外部 embedding 绑定，检索模式已回退为纯本地词法/AST 检索。')
+        setRoutingNotice(
+          node === 'embedding'
+            ? '已解除外部 embedding 绑定，检索模式已回退为纯本地词法/AST 检索。'
+            : '已解除外部 cross_verify 绑定，交叉复核路由已回退继承主模型。',
+        )
       } catch (e) {
         if (!(e instanceof ApiError) || e.status !== 409) throw e
         if (!live() || authSignal.aborted || currentId.current !== projectId) return
@@ -526,16 +903,22 @@ export function ProjectEditor({ id }: { id?: string }) {
       'version_ref',
       'source_dir',
       'manual_api_doc_path',
+      'linter_config_path',
       'requirements_path',
       'contract_rules_path',
       'arch_doc_path',
       'test_records_path',
       'openapi_ref',
       'base_url',
+      'frontend_url',
       'ai_profile_id',
       'code_rag_enabled',
       'graph_rag_enabled',
       'top_k',
+      'linter_enabled',
+      'e2e_config',
+      'cross_verify_config',
+      'cross_verify',
       'embedding',
     ].find((f) => text.includes(f))
     if (field)
@@ -545,17 +928,32 @@ export function ProjectEditor({ id }: { id?: string }) {
           'code_rag_enabled',
           'graph_rag_enabled',
           'top_k',
+          'linter_enabled',
+          'e2e_config',
+          'cross_verify_config',
+          'cross_verify',
           'embedding',
         ].includes(field)
           ? 2
           : field === 'name' || field === 'version_ref'
             ? 0
             : 1,
-        field: field === 'embedding' ? 'embedding-fallback' : field,
+        field:
+          field === 'embedding'
+            ? 'embedding-fallback'
+            : field === 'cross_verify'
+              ? 'cross-verify-fallback'
+              : field === 'e2e_config'
+                ? 'e2e_enabled'
+                : field === 'cross_verify_config'
+                  ? 'cross_verify_enabled'
+                  : field,
         message: text,
       })
     else if (e.problem.code === 'STRICT_OFFLINE_CONFLICT' && embConflict)
       locate({ step: 2, field: 'embedding-fallback', message: text })
+    else if (e.problem.code === 'STRICT_OFFLINE_CONFLICT' && cvConflict)
+      locate({ step: 2, field: 'cross-verify-fallback', message: text })
     else if (
       [
         'UNSAFE_PATH_OR_SSRF_BLOCKED',
@@ -566,17 +964,29 @@ export function ProjectEditor({ id }: { id?: string }) {
       locate({
         step: 1,
         field:
-          c.manual_api_doc_path !== original?.manual_api_doc_path
-            ? 'manual_api_doc_path'
-            : c.mode === 'blackbox'
-              ? 'openapi_ref'
-              : 'source_dir',
+          c.linter_config_path !== original?.linter_config_path
+            ? 'linter_config_path'
+            : c.frontend_url !== original?.frontend_url
+              ? 'frontend_url'
+              : c.manual_api_doc_path !== original?.manual_api_doc_path
+                ? 'manual_api_doc_path'
+                : c.mode === 'blackbox'
+                  ? 'openapi_ref'
+                  : 'source_dir',
         message: text,
       })
   }
   function save() {
     if (embConflict) {
       locate({ step: 2, field: 'embedding-fallback', message: '严格离线与外部 embedding 路由冲突' })
+      return
+    }
+    if (cvConflict) {
+      locate({
+        step: 2,
+        field: 'cross-verify-fallback',
+        message: '严格离线与外部 cross_verify 路由冲突',
+      })
       return
     }
     if (issues.length) {
@@ -690,7 +1100,9 @@ export function ProjectEditor({ id }: { id?: string }) {
                 projectId={id}
                 routing={routing}
                 embConflict={embConflict}
-                onFallbackEmbedding={fallbackEmbedding}
+                cvConflict={cvConflict}
+                onFallbackEmbedding={() => fallbackRoute('embedding')}
+                onFallbackCrossVerify={() => fallbackRoute('cross_verify')}
                 routingNotice={routingNotice}
                 busy={busy}
               />
@@ -751,6 +1163,27 @@ export function ProjectEditor({ id }: { id?: string }) {
               </div>
             </Notice>
           )}
+          {cvConflict && step !== 2 && (
+            <Notice>
+              <div className="between">
+                <span>
+                  严格离线已启用，但 <code>cross_verify</code> 节点绑定了外部模型（
+                  {cvConflict.label}）。
+                </span>
+                <button
+                  onClick={() =>
+                    locate({
+                      step: 2,
+                      field: 'cross-verify-fallback',
+                      message: 'cross_verify 冲突',
+                    })
+                  }
+                >
+                  前往步骤 3 处理
+                </button>
+              </div>
+            </Notice>
+          )}
           <Notice>{action.error}</Notice>
           {reconcile && (
             <Notice tone="missing">
@@ -793,7 +1226,7 @@ export function ProjectEditor({ id }: { id?: string }) {
             <div className="row">
               {id && step === 1 && (
                 <button
-                  disabled={!!blocked.length || !!embConflict || !!profiles.error}
+                  disabled={!!blocked.length || !!routingConflict || !!profiles.error}
                   onClick={save}
                 >
                   保存配置
@@ -807,7 +1240,7 @@ export function ProjectEditor({ id }: { id?: string }) {
               ) : (
                 <button
                   className="primary"
-                  disabled={reconcile || !!blocked.length || !!embConflict || !!profiles.error}
+                  disabled={reconcile || !!blocked.length || !!routingConflict || !!profiles.error}
                   onClick={save}
                 >
                   {id ? '保存配置' : '创建项目'}

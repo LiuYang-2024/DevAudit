@@ -1,4 +1,4 @@
-// v0.3-M2-frozen. IDs are opaque. Never serialize response objects as inputs.
+// v0.3-M3-frozen. IDs are opaque. Never serialize response objects as inputs.
 export interface Paging {
   page?: number
   page_size?: number
@@ -71,6 +71,47 @@ export interface RetrievalConfigSnapshot {
   top_k: number
   retrieval_mode?: RetrievalMode
 }
+export interface E2ERoute {
+  path: string
+  label?: string
+  requires_auth?: boolean
+  role?: string
+  expected_text?: string
+}
+export interface E2ELoginFlow {
+  login_path: string
+  account_label?: string
+  role: string
+  username_selector: string
+  pass_field_selector: string
+  submit_selector: string
+  success_path_prefix?: string
+}
+export interface E2EConfig {
+  enabled?: boolean
+  routes?: E2ERoute[]
+  login_flow?: E2ELoginFlow | null
+  capture_screenshots?: boolean
+  timeout_sec?: number
+}
+export interface CrossVerifyConfig {
+  enabled?: boolean
+  independent_prompt?: boolean
+  max_candidates?: number
+}
+export interface M3ConfigSnapshot {
+  linter_enabled: boolean
+  e2e_enabled: boolean
+  cross_verify_enabled: boolean
+}
+export interface AIUsage {
+  total_calls: number
+  cross_verify_calls: number
+  prompt_tokens: number | null
+  completion_tokens: number | null
+  total_tokens: number | null
+  token_source: 'provider_usage' | 'unavailable' | (string & {})
+}
 export interface Config {
   name: string
   version_ref: string
@@ -83,6 +124,11 @@ export interface Config {
   strong_build_check?: boolean
   blocking_policy?: Policy
   retrieval_config?: RetrievalConfig
+  linter_config_path?: string | null
+  linter_enabled?: boolean
+  frontend_url?: string | null
+  e2e_config?: E2EConfig
+  cross_verify_config?: CrossVerifyConfig
   source_dir?: string | null
   manual_api_doc_path?: string | null
   requirements_path?: string | null
@@ -196,6 +242,9 @@ export interface Batch {
   missing_roles?: string[]
   retrieval_config?: RetrievalConfigSnapshot
   graph_ready?: boolean
+  m3_config?: M3ConfigSnapshot
+  e2e_available?: boolean
+  ai_usage?: AIUsage | null
 }
 export interface ExportState {
   readonly_export_eligible: boolean
@@ -241,6 +290,7 @@ export interface Finding {
     | 'code_rag'
     | 'graph_rag'
     | 'llm_proposal'
+    | 'cross_verify'
     | 'dynamic_httpx'
     | 'dynamic_schemathesis'
     | 'dynamic_playwright'
@@ -269,7 +319,7 @@ export type ExecStatus =
   | 'SKIPPED_MISSING_PARAM'
   | 'UNKNOWN_OUTCOME'
 export interface Attempt {
-  runner?: 'httpx' | 'schemathesis'
+  runner?: 'httpx' | 'schemathesis' | 'playwright'
   attempt_id?: string
   case_id: string
   attempt_no: number
@@ -313,6 +363,69 @@ export interface RetrievedChunk {
   summary: string | null
   purged?: boolean
 }
+export interface LinterEvidence {
+  contract_name: string
+  contract_type: string
+  source_module?: string
+  target_module?: string
+  import_chain?: string[]
+  file_path?: string
+  line?: number
+  location_ref?: string
+  statement?: string
+  ignored_imports_count?: number
+  ignored_imports?: string[]
+}
+export interface E2EFailedRequest {
+  method: string
+  path: string
+  status: number | null
+}
+export interface E2EScreenshot {
+  artifact_id: string
+  route_path: string
+  preview_url: string
+  sha256: string
+  width: number
+  height: number
+  redacted: boolean
+  purged: boolean
+}
+export interface E2EEvidence {
+  probe_id: string
+  kind: string
+  route_path: string
+  role: string
+  defect_types: string[]
+  console_errors: string[]
+  page_errors: string[]
+  failed_requests: E2EFailedRequest[]
+  screenshots: E2EScreenshot[]
+  purged: boolean
+}
+export type CrossVerifyStatus = 'consensus' | 'challenged' | 'supplemented' | 'conflict'
+export interface CrossVerifyCitation {
+  kind?: string
+  operation?: string
+  file?: string
+  line?: number
+  quote?: string
+}
+export interface CrossVerifyOpinion {
+  node_type: string
+  model: string
+  stance: 'agree' | 'challenge' | 'supplement' | (string & {})
+  category?: Category | string
+  severity?: Severity | string
+  evidence_verified: boolean
+  rationale: string
+  citations?: CrossVerifyCitation[]
+}
+export interface CrossVerifySummary {
+  status: CrossVerifyStatus | (string & {})
+  conflict_detected: boolean
+  opinions: CrossVerifyOpinion[]
+}
 export interface Evidence extends Finding {
   locations?: Location[]
   requirement: string | null
@@ -323,6 +436,9 @@ export interface Evidence extends Finding {
   reviews: Review[]
   retrieved_chunks?: RetrievedChunk[]
   graph_node_id?: string | null
+  linter_evidence?: LinterEvidence | null
+  e2e_evidence?: E2EEvidence | null
+  cross_verify?: CrossVerifySummary | null
 }
 export interface Expected {
   expected_statuses: number[]
@@ -352,8 +468,27 @@ export interface Case extends CaseEdit {
   overrides_requirement_expectation: boolean
   yaml_raw: string
 }
+export interface E2EProbe {
+  probe_id: string
+  kind: 'login_check' | 'route_render' | (string & {})
+  label: string
+  path: string
+  role: string
+  is_mutating: boolean
+  selected: boolean
+}
+export interface E2EPlanSummary {
+  available: boolean
+  enabled: boolean
+  target_url: string | null
+  max_probes: number
+  e2e_digest: string | null
+  reason: string | null
+  probes: E2EProbe[]
+}
 export interface Plan extends ExportState {
   fuzz?: Fuzz
+  e2e?: E2EPlanSummary
   batch_id: string
   version: number
   plan_revision: number
@@ -362,6 +497,8 @@ export interface Plan extends ExportState {
 }
 export interface PlanInput {
   fuzz_enabled?: boolean
+  e2e_enabled?: boolean
+  e2e_probe_ids?: string[]
   expected_plan_revision: number
   cases: CaseEdit[]
   confirm_readonly_export?: boolean
@@ -373,6 +510,7 @@ export type Resume = { expected_version: number } & (
       expected_plan_revision: number
       plan_digest: string
       confirm_fuzz?: boolean
+      confirm_e2e?: boolean
       confirm_mutating?: boolean
     }
 )
@@ -551,7 +689,7 @@ export interface BatchGraph {
   broken_links: BrokenLink[]
   stats: GraphStats
 }
-export type Experiment = 'E0-static' | 'E0' | 'E1' | 'E1b' | 'E2' | 'E3'
+export type Experiment = 'E0-static' | 'E0' | 'E1' | 'E1b' | 'E2' | 'E3' | 'E4'
 export type M2Metric =
   | 'cross_file_recall_at_k'
   | 'broken_link_precision'
@@ -559,6 +697,23 @@ export type M2Metric =
   | 'rag_fp_suppression_rate'
 export type M2Breakdown = Partial<Record<M2Metric, { numerator: number; denominator: number }>>
 export type M2Metrics = Partial<Record<M2Metric, number | null>>
+export type M3Metric =
+  | 'layer_violation_recall'
+  | 'e2e_defect_capture_rate'
+  | 'cross_verify_conflict_recall'
+  | 'cross_verify_cap_compliance_rate'
+export type M3Breakdown = Partial<Record<M3Metric, { numerator: number; denominator: number }>>
+export type M3Metrics = Partial<Record<M3Metric, number | null>>
+export interface CostComparison {
+  total_ai_calls: number | null
+  alignment_calls?: number | null
+  cross_verify_calls: number | null
+  prompt_tokens: number | null
+  completion_tokens: number | null
+  total_tokens: number | null
+  token_source?: 'provider_usage' | 'unavailable' | (string & {}) | null
+  tokens_per_extra_finding: number | null
+}
 export interface RunInput {
   suite: 'demo-report-app'
   experiment: Experiment
@@ -603,6 +758,9 @@ export interface Run {
   common_breakdown?: Breakdown
   m2_metrics?: M2Metrics | null
   m2_breakdown?: M2Breakdown | null
+  m3_metrics?: M3Metrics | null
+  m3_breakdown?: M3Breakdown | null
+  cost_comparison?: CostComparison | null
   security_pass: boolean | null
   security_details?: JsonObject
   stage_durations_ms?: Record<string, number>
