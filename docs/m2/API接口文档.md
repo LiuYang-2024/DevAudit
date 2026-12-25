@@ -1,7 +1,7 @@
 # DevAudit M2｜API接口文档
 
-> **状态**：`v0.3-M2-d1 · 待评审`  
-> PROJ-003 DevAudit · 2026-12-25 · `main@704db82` · 相对 [M1a API](../m1a/API接口文档.md)（`v0.3-M1a-frozen`）与 [M1b API](../m1b/API接口文档.md)（`v0.3-M1b-frozen`）的增量接口契约。依据 `baseline_v0.3` 的 `04`、`06`、`08`、`11`。未编写产品代码，未执行测试。
+> **状态**：`v0.3-M2-frozen · 已冻结`  
+> PROJ-003 DevAudit · 2026-12-25 · `main@704db82` · 相对 [M1a API](../m1a/API接口文档.md)（`v0.3-M1a-frozen`）与 [M1b API](../m1b/API接口文档.md)（`v0.3-M1b-frozen`）的增量接口契约，已按 [M2设计一致性预审与裁决单](M2设计一致性预审与裁决单.md) 正式冻结。依据 `baseline_v0.3` 的 `04`、`06`、`08`、`11`。
 
 **兼容基线**　保留 `OP-01～30` 与 `OP-32～34` 既有行为与响应语义；**开放预留接口 `OP-31`**，零新增编号。M1a/M1b 旧调用方省略 `retrieval_config` 时服务端按全关默认处理，100% 零回归。
 

@@ -6,7 +6,7 @@
 - 优先级：**P0（最高优先级，用户 2026-12-24 正式授权主攻）**
 - 目标：打造可复用、可外发的本地软件项目审查与验收 Web 平台与 CLI 内核（全量选项 C 能力，按方案 1 里程碑 M1a[S1~S4] / M1b → M4 逐层点亮）
 - 本地代码仓：`C:\Users\Windows\Desktop\项目\测试平台\DevAudit`（已同步至 `https://github.com/LiuYang-2024/DevAudit.git` `origin/main`；已注册至 Orca 仓库管理 `dda92eae-d346-4c66-a022-8e5594f1883b`）
-- 当前阶段：**M2 增量专业设计阶段（Code RAG + 轻量 GraphRAG · `AC-13` / `AC-14` · Gemini Neon High，零 Codex 消耗）**（M1a 16/16 与 M1b 8/8 均已获用户正式验收通过；按 ADR-070 产出 `docs/m2/` 增量设计并评审冻结后再编码，正式测试延至 M2 全量集成后统一启动）
+- 当前阶段：**M2 前后端并行开发阶段（Code RAG + 轻量 GraphRAG · `AC-13` / `AC-14` · Gemini Neon High，零 Codex 消耗）**（M1a 16/16 与 M1b 8/8 均已获用户正式验收通过；`docs/m2/` 已按 `M2-D1`～`M2-D5` 冻结为 `v0.3-M2-frozen`，正式测试严格延至 M2 全量合流集成后统一启动）
 - 模型额度调度备注：用户 2026-12-25 指令后续开发与验收优先切用 **Antigravity (`gemini-4-neon`, `effort=high`)** 顶替，避免消耗 Codex 5 小时额度（不记录任何账号凭证/密钥）
 - 最近更新：2026-12-25
 
@@ -30,19 +30,21 @@
 - 完成 M1b 首轮 QA 全部 4 项缺陷修复并零冲突合流至 `main`（`a051f13`：修复 `MD-01` D4 白屏、`MD-02` P8 共同集消融对照、`MD-03` `OP-12` 鉴权标志/受管端点与脱敏误伤布尔值、`MD-04` 预算截断/OpenAPI 边界探针与 `OP-33` 耗时/安全明细；前端 67/67、后端 `ENG-01` 3/3 + 157 pytest + 4 组 eval 全过）。
 - 完成 **M1b 正式测试第二轮复测（`main@eb9dbea` · Gemini Neon High）**：**8/8 全部通过、0 不通过、0 缺证**，`MD-01`/`MD-02`/`MD-03`/`MD-04b` 均核验关闭，`MD-04a` 已修复预算截断与 `query_bounds` 探针（留 1 项非阻塞 P2 后续优化记录），QA 正式建议 **GO 放行 M1b**（详见 `docs/m1b/M1b正式测试验收报告.md`）。
 - **用户于 2026-12-25 在 `item:113` 正式确认验收通过 M1b**，并指令直接启动 **M2 里程碑（代码语义检索 Code RAG 与轻量关系图谱 GraphRAG）**（`item:113` 结项）。
+- 完成 M2 双端 6 份增量专业设计（`design-m2@fd4068e`）及架构师跨端预审与 `M2-D1`～`M2-D5` 裁决（外部 `embedding` D2 单独派发、`003_m2` `findings` DB+应用双重封顶 CHECK、单表 `batch_graphs` 脱敏快照、独立 `golden-m2.json` + `src/service.py` 增量隔离、`OP-31` 未就绪 `200` 语义），冻结为 `v0.3-M2-frozen` 并结项 `item:114`。
 
 ## 进行中
-- **M2 增量专业设计与契约评审（Gemini Neon High，零 Codex 消耗，100% 兼容 M1a+M1b）**：
-  - 按 `ADR-070` 产出 `docs/m2/` 后端四份增量设计文档（概要/详细/API `OP-31`+`E2`/`E3`/数据库 `003_m2` 迁移草案）与前端两份增量设计文档（P7 关系图谱页、P2/P8 增量映射与低保真交互，沿用 Stitch Tokens 与零 CDN）。
+- **M2 前后端并行开发与基础自检（Gemini Neon High，零 Codex 消耗，100% 兼容 M1a+M1b）**：
+  - 后端独立 worktree（`feat-m2-be`）：落地 `003_m2` 无损迁移（18 表/21 索引 + `findings` 封顶 CHECK）、`domain/retrieval.py`、`domain/graph_rules.py`、`infrastructure/graph.py`（NetworkX）、AST 语义分块、`OP-02～04/14～18/22/31～33`、`purge` 联动与 `E2`/`E3` 消融评测（不改 M1a/M1b 黄金分母）。
+  - 前端独立 worktree（`feat-m2-fe`）：落地 P7 跨层关系图谱页（纯本地 React+SVG 零 CDN）、P2 步骤 3 知识检索开关组与严格离线回退、D1 RAG 片段与图谱定位联动、D2 扩展预览、P8 `E2`/`E3` 与 M2 专项对比表、D4 图谱入口。
 
 ## 待办
-- 架构师完成 M2 跨端一致性预审并冻结 `v0.3-M2-frozen` 后，启动 M2 前后端并行开发与全量回归，集成收口后统一启动 M2 正式测试验收（`AC-13`、`AC-14`、`E2/E3` 及 M1a+M1b 零回退）。
+- M2 前后端交付并零冲突合流集成、全量实跑验证（`ENG-01` + 存量迁移 + 全量 `pytest` + 6 组 `eval` + 前端 0 外链/单测）后，统一启动独立只读 Gemini Neon High QA Worker 开展 M2 正式测试验收（`AC-13`、`AC-14`、`E2`/`E3` 及 M1a+M1b 零回退）。
 
 ## 阻塞事项
 - 无。
 
 ## 待用户决策
-- 无（M2 增量专业设计正在 Gemini Neon High 独立工作区推进中）。
+- 无（M2 契约已冻结，正在 Gemini Neon High 独立工作区并行开发中）。
 
 ## 下一步
-- 收到 `docs/m2/` 增量设计初稿后完成跨端预审、冻结契约并立即推进 M2 开发。
+- 收齐 M2 后端与前端双端交付并完成秘密扫描、合流集成与全量自检，随后统一启动 M2 正式测试验收。
