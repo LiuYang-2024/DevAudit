@@ -1,9 +1,8 @@
 import { useEffect, useState } from 'react'
 import { api, ApiError } from './api.ts'
-import { compatible } from './domain.ts'
 import { Notice, Skeleton, focusField, settings, useAction, useLoad } from './ui.tsx'
 import type { Profile, Routes } from './types.ts'
-import { nodes, emptyRoutes } from './routing.ts'
+import { nodes, emptyRoutes, routeCompatible } from './routing.ts'
 
 export function RoutingPanel({
   project,
@@ -37,7 +36,7 @@ export function RoutingPanel({
   const routes = draft ?? saved?.routes ?? emptyRoutes
   const get = (id?: string | null) => profiles.find((m) => m.id === id)
   const blocked = nodes.find(
-    (n) => routes[n] && (!get(routes[n]) || !compatible(get(routes[n])!, offline)),
+    (n) => routes[n] && (!get(routes[n]) || !routeCompatible(n, get(routes[n])!, offline)),
   )
   const dirty = nodes.some((n) => routes[n] !== (saved?.routes[n] ?? null))
   function save() {
@@ -117,17 +116,25 @@ export function RoutingPanel({
                           不可用 · {routes[n]}
                         </option>
                       )}
-                      {profiles.map((m) => (
-                        <option key={m.id} value={m.id} disabled={!compatible(m, offline)}>
-                          {m.label} ·{' '}
-                          {m.provider_mode === 'disabled' ? '关闭节点' : m.provider_mode}{' '}
-                          {!compatible(m, offline) && '· 离线不可用'}
-                        </option>
-                      ))}
+                      {profiles.map((m) => {
+                        const ok = routeCompatible(n, m, offline)
+                        return (
+                          <option key={m.id} value={m.id} disabled={!ok}>
+                            {m.label} ·{' '}
+                            {m.provider_mode === 'disabled' ? '关闭节点' : m.provider_mode}{' '}
+                            {!ok &&
+                              (n === 'embedding' &&
+                              (m.provider_mode === 'local_cli_agent' ||
+                                m.provider_mode === 'http_mcp_agent')
+                                ? '· embedding 仅支持 BYOM/关闭'
+                                : '· 离线不可用')}
+                          </option>
+                        )
+                      })}
                     </select>
                   </td>
                   <td>
-                    {off
+                    {off && !(n === 'embedding' && config.retrieval_config?.code_rag_enabled && id)
                       ? '项目已关闭'
                       : !saved
                         ? '尚无快照'
@@ -140,7 +147,12 @@ export function RoutingPanel({
                             ')'
                           : '未启用'}
                   </td>
-                  <td>{!off && saved?.active_nodes.includes(n) ? '是' : '否'}</td>
+                  <td>
+                    {(!off || (n === 'embedding' && !!config.retrieval_config?.code_rag_enabled)) &&
+                    saved?.active_nodes.includes(n)
+                      ? '是'
+                      : '否'}
+                  </td>
                 </tr>
               )
             })}

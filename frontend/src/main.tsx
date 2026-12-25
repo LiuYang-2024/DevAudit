@@ -16,9 +16,11 @@ import { Overview } from './Overview.tsx'
 import { ProjectEditor } from './ProjectEditor.tsx'
 import { Models } from './Models.tsx'
 import { BatchPage } from './BatchPage.tsx'
+import { graphFocusParam, sanitizeHash } from './graphState.ts'
 
 const sections = {
   workbench: '审查工作台',
+  graph: '关系图谱',
   privacy: '单批隐私确认',
   plan: '人工确认',
   report: '验收报告',
@@ -32,17 +34,19 @@ function App() {
   const [route, setRoute] = useState(location.hash)
   const [jump, setJump] = useState(0)
   const stopped = useSyncExternalStore(subscribe, () => authSignal.aborted)
-  const match = route.match(
-    /^#\/projects\/([\w-]+)\/batches\/([\w-]+)\/(workbench|privacy|plan|report)(?:\/findings\/([\w-]+)(?:\/([1-9]\d*))?)?$/,
+  const routePath = route.split('?')[0]
+  const match = routePath.match(
+    /^#\/projects\/([\w-]+)\/batches\/([\w-]+)\/(workbench|graph|privacy|plan|report)(?:\/findings\/([\w-]+)(?:\/([1-9]\d*))?)?$/,
   )
-  const edit = route.match(/^#\/projects\/([\w-]+)\/settings$/)?.[1]
+  const edit = routePath.match(/^#\/projects\/([\w-]+)\/settings$/)?.[1]
   const p = match?.[1],
     b = match?.[2],
     tab = match?.[3] as Section | undefined
-  const modelProject = route.match(/^#\/models\/([\w-]+)$/)?.[1]
-  const evaluation = route === '#/evaluation'
-  const models = route === '#/models' || !!modelProject,
-    create = route === '#/projects/new'
+  const focus = tab === 'graph' ? graphFocusParam(route) : undefined
+  const modelProject = routePath.match(/^#\/models\/([\w-]+)$/)?.[1]
+  const evaluation = routePath === '#/evaluation'
+  const models = routePath === '#/models' || !!modelProject,
+    create = routePath === '#/projects/new'
   const title = stopped
     ? '需要重新认证'
     : evaluation
@@ -127,10 +131,10 @@ function App() {
           DA
         </a>
         {nav('folder_open', '项目总览', '#/', !models && !tab && !evaluation)}
-        {(['workbench', 'plan', 'report'] as const).map((t, i) => (
+        {(['workbench', 'graph', 'plan', 'report'] as const).map((t, i) => (
           <div key={t}>
             {nav(
-              ['fact_check', 'checklist', 'summarize'][i],
+              ['fact_check', 'account_tree', 'checklist', 'summarize'][i],
               sections[t],
               p && b ? batchLink(p, b, t) : undefined,
               tab === t || (t === 'workbench' && tab === 'privacy'),
@@ -178,6 +182,7 @@ function App() {
               tab={tab}
               finding={match?.[4]}
               page={match?.[5] ? Number(match[5]) : undefined}
+              focus={focus}
             />
           ) : (
             <Overview />
@@ -189,7 +194,7 @@ function App() {
 }
 // The local launcher exchanges the one-time credential and redirects (303).
 // Never retain query parameters or treat one as an API token.
-const hash = /^#\/[\w/-]*$/.test(location.hash) ? location.hash : ''
+const hash = sanitizeHash(location.hash)
 if (location.search || hash !== location.hash)
   history.replaceState(null, '', location.pathname + hash)
 // The host may switch in place or navigate to a new local session.

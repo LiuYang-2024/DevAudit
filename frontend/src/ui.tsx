@@ -156,3 +156,5 @@ export function focusField(id: string) {
 export const settings = (p: string) => '#/projects/' + p + '/settings'
 export const batchLink = (p: string, b: string, tab = 'workbench') =>
   '#/projects/' + p + '/batches/' + b + '/' + tab
+export const graphLink = (p: string, b: string, focus?: string) =>
+  batchLink(p, b, 'graph') + (focus ? '?focus=' + encodeURIComponent(focus) : '')

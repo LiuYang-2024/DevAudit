@@ -215,10 +215,88 @@
 .metrics h2 {
   font-size: 28px;
 }
+.graph-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.graph-toolbar {
+  gap: 10px;
+}
+.graph-filters {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.graph-filters input[type='search'] {
+  min-height: 30px;
+  font-size: 12px;
+  padding: 4px 10px;
+  width: min(260px, 100%);
+}
+.graph-split {
+  flex: 1;
+  min-height: 360px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 340px);
+}
+.graph-canvas-pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid #e4e4e7;
+  background: #fff;
+}
+.graph-canvas-wrap {
+  flex: 1;
+  overflow: auto;
+  padding: 12px;
+}
+.graph-svg {
+  display: block;
+}
+.graph-node {
+  cursor: pointer;
+}
+.graph-node:focus-visible rect {
+  stroke: #3730a3;
+  stroke-width: 2.5px;
+}
+.graph-skeleton {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(180px, 1fr));
+  gap: 16px;
+  padding: 20px;
+  overflow: auto;
+}
+.graph-drawer {
+  min-width: 0;
+}
+.graph-drawer .jump {
+  color: #0f172a;
+}
+.rag-chunk {
+  border-top: 1px solid #e4e4e7;
+  padding-top: 10px;
+}
+.rag-chunk:first-of-type {
+  border-top: 0;
+  padding-top: 0;
+}
 @media (max-width: 850px) {
-  .split {
+  .split,
+  .graph-split {
     display: block;
     flex: none;
+  }
+  .graph-canvas-pane {
+    border-right: 0;
+    border-bottom: 1px solid #e4e4e7;
   }
   .list-scroll {
     max-height: 360px;

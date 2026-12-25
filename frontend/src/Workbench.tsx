@@ -12,7 +12,7 @@ import {
 } from './batchState.ts'
 import { Attempts, History, Pager, useSubmission, type Context } from './BatchUI.tsx'
 import type { Evidence, Finding, Review, Verdict } from './types.ts'
-import { focusField, Icon, Notice, Skeleton, useAction, useLoad } from './ui.tsx'
+import { focusField, graphLink, Icon, Notice, Skeleton, useAction, useLoad } from './ui.tsx'
 
 export function Tags({ item: f }: { item: Finding }) {
   const [tone, label] = verdicts[f.verdict]
@@ -383,7 +383,44 @@ function EvidencePane({
         </div>
         <p>静态声明不能证明运行正确，全局中间件需人工复核。</p>
         <p>下一步 · {f.next_action}</p>
+        {f.graph_node_id && b.graph_ready === true && (
+          <div className="mt-3">
+            <a className="btn" href={graphLink(b.project_id, b.batch_id, f.graph_node_id)}>
+              <Icon name="account_tree" />
+              在关系图谱中定位
+            </a>
+          </div>
+        )}
       </div>
+      {!!f.retrieved_chunks?.length && (
+        <details open className="paper stack" aria-label="Code RAG 命中代码片段">
+          <summary className="row">
+            <strong>Code RAG 命中代码片段（{f.retrieved_chunks.length}）</strong>
+            <span className="badge review">仅候选参考，不作终裁</span>
+          </summary>
+          <small>检索片段仅作定位辅助，不直接判定通过或缺陷。</small>
+          <div className="stack">
+            {f.retrieved_chunks.map((chunk, idx) => (
+              <div key={chunk.chunk_id || idx} className="rag-chunk stack">
+                <div className="row">
+                  <code>
+                    {chunk.file_path}:{chunk.start_line}-{chunk.end_line}
+                  </code>
+                  {chunk.symbol_name && <span className="badge">{chunk.symbol_name}</span>}
+                  {chunk.chunk_kind && <small>{chunk.chunk_kind}</small>}
+                  <span className="badge">分值 {chunk.score.toFixed(2)}</span>
+                  {chunk.match_mode && <code>{chunk.match_mode}</code>}
+                </div>
+                {chunk.purged || chunk.summary === null ? (
+                  <small>代码片段已清理</small>
+                ) : (
+                  <pre>{chunk.summary}</pre>
+                )}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
       <div>
         <h3 className="mb-2">关联执行尝试</h3>
         <Attempts items={f.attempts_summary} />
