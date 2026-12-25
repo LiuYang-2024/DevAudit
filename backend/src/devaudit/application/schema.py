@@ -184,7 +184,45 @@ class Sample(Input):
     value: S
 
 
+Identifier = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")]
+
+
+class LoginFields(Input):
+    account_field: Identifier
+    pass_field: Identifier
+
+
+class Declaration(Input):
+    endpoint_path: Annotated[str, Field(max_length=256, pattern=r"^/[A-Za-z0-9_/-]*$")]
+    method: Literal["POST"]
+    content_type: Literal["json", "form"]
+    body_template: LoginFields
+    extract_from: Literal["json_path", "header", "cookie"]
+    extract_key: str
+    inject_as: Literal["bearer", "header", "cookie"]
+    inject_name: Identifier | None = None
+
+    @model_validator(mode="after")
+    def valid(self):
+        require("//" not in self.endpoint_path)
+        require(self.body_template.account_field != self.body_template.pass_field)
+        parts = self.extract_key.split(".")
+        require(
+            len(parts) <= (8 if self.extract_from == "json_path" else 1)
+            and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", p) for p in parts)
+        )
+        if self.extract_from == "header":
+            require(
+                self.extract_key.lower() not in {"location", "cookie", "set-cookie"}
+            )
+        require((self.inject_as == "bearer") == (self.inject_name is None))
+        if self.inject_as == "bearer":
+            require("inject_name" not in self.model_fields_set)
+        return self
+
+
 class Auth(Input):
+    login_exchange: Declaration | None = None
     role: S
     type: Literal["bearer", "cookie", "api_key_header"]
     header_name: Annotated[S, Field(pattern=r"^[a-zA-Z0-9_-]+$")] | None = None
@@ -193,6 +231,16 @@ class Auth(Input):
     @model_validator(mode="after")
     def valid(self):
         require(self.role.casefold() != "anonymous")
+        if d := self.login_exchange:
+            require(
+                self.type
+                == ("api_key_header" if d.inject_as == "header" else d.inject_as)
+            )
+            if d.inject_as == "header":
+                require(
+                    self.header_name
+                    and self.header_name.lower() == d.inject_name.lower()
+                )
         require((self.type == "api_key_header") == bool(self.header_name))
         if self.header_name:
             require(
@@ -225,7 +273,42 @@ class Auth(Input):
         return self
 
 
+class Exchange(Input):
+    role: S
+    login_ref: Annotated[str, Field(pattern=r"^session:[A-Za-z0-9_-]{1,160}$")]
+    login_exchange: Declaration
+
+    @model_validator(mode="after")
+    def valid(self):
+        d = self.login_exchange
+        header = d.inject_as == "header"
+        Auth(
+            role=self.role,
+            type="api_key_header" if header else d.inject_as,
+            header_name=d.inject_name if header else None,
+            secret_ref=self.login_ref,
+            login_exchange=d,
+        )
+        return self
+
+
+class BlackboxPolicy(Input):
+    rate_limit_rps: Annotated[int, Field(ge=1, le=20)] | None = None
+    readonly_max_retries: Annotated[int, Field(ge=0, le=2)] = 0
+    max_response_bytes: Annotated[int, Field(ge=1024, le=2000000)] = 2000000
+    timeout_sec: Annotated[int, Field(ge=1, le=10)] = 10
+
+    @model_validator(mode="after")
+    def valid(self):
+        require(
+            "rate_limit_rps" not in self.model_fields_set
+            or self.rate_limit_rps is not None
+        )
+        return self
+
+
 class Config(Input):
+    blackbox_policy: BlackboxPolicy | None = None
     name: S
     mode: Mode
     version_ref: S
@@ -263,6 +346,31 @@ class Config(Input):
     @model_validator(mode="after")
     def valid(self):
         require((self.ai_provider_mode == "disabled") == (self.ai_profile_id is None))
+        require(
+            self.mode == "blackbox" or self.blackbox_policy is None,
+            "PROJECT_POLICY_VIOLATION",
+        )
+        if self.e2e_config.enabled:
+            exchanges = {a.role for a in self.auth_profiles if a.login_exchange}
+            require(
+                not self.e2e_config.login_flow
+                or self.e2e_config.login_flow.role not in exchanges,
+                "PROJECT_POLICY_VIOLATION",
+            )
+            if self.frontend_url and self.frontend_url.rstrip("/") != (
+                self.base_url or ""
+            ).rstrip("/"):
+                require(
+                    not exchanges.intersection(
+                        route.role for route in self.e2e_config.routes
+                    ),
+                    "PROJECT_POLICY_VIOLATION",
+                )
+        require(
+            self.environment != "prod"
+            or not any(a.login_exchange for a in self.auth_profiles),
+            "PROJECT_POLICY_VIOLATION",
+        )
         require(self.mode != "whitebox" or self.source_dir)
         require(self.mode != "blackbox" or not self.source_dir)
         require(self.source_dir or self.openapi_ref)
@@ -387,9 +495,17 @@ class Profile(Input):
         return self
 
 
+LoginValue = Annotated[str, Field(min_length=1, max_length=4096)]
+
+
+class LoginInputs(Input):
+    account_input: LoginValue
+    pass_input: LoginValue
+
+
 class Secret(Input):
-    scope: Literal["ai", "target"]
-    value: Annotated[str, Field(min_length=1, max_length=8192)]
+    scope: Literal["ai", "target", "login_exchange"]
+    value: Annotated[str, Field(min_length=1, max_length=8192)] | LoginInputs
     project_id: ID | None = None
     batch_id: ID | None = None
     ai_profile_id: ID | None = None
@@ -398,6 +514,18 @@ class Secret(Input):
 
     @model_validator(mode="after")
     def valid(self):
+        if self.scope == "login_exchange":
+            require(
+                self.project_id
+                and self.role
+                and self.role.casefold() != "anonymous"
+                and self.model_fields_set == {"scope", "project_id", "role", "value"}
+                and isinstance(self.value, LoginInputs)
+            )
+            for value in self.value.model_dump().values():
+                require(value.strip() and not any(c in value for c in "\r\n\0"))
+            return self
+        require(isinstance(self.value, str))
         require(self.value.strip() and not any(c in self.value for c in "\r\n\0"))
         if self.scope == "ai":
             require(
@@ -418,7 +546,13 @@ class Cancel(Input):
     expected_version: PositiveInt
 
 
+class RuleAction(Input):
+    action: Literal["disable", "enable", "delete"]
+    expected_version: PositiveInt
+
+
 class Review(Input):
+    promote_to_memory: bool = False
     decision: Literal[
         "confirm_defect",
         "approve_exception",

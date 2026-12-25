@@ -3,6 +3,7 @@
 import re
 
 from .verdict import MATCH
+from .graph_rules import compute_stats
 
 
 def primary_attempt(records, payload):
@@ -57,3 +58,63 @@ def runtime_fields(build, scope, operation, role):
         "symbol_aligned": None,
         "evidence_scope": scope if limit in scope else f"{scope}；{limit}",
     }
+
+
+BOUNDARY = "仅基于契约与运行态观测"
+
+
+def blackbox(entry):
+    result = dict(
+        entry, code_location=None, observation_boundary=BOUNDARY, symbol_aligned=None
+    )
+    location = entry.get("location_ref") or ""
+    if not re.fullmatch(r"[A-Z]+ /[^?#\s]*(?: \[role=[^\]]+\])?", location):
+        result["location_ref"] = None
+    if "locations" in result:
+        result.update(locations=[], retrieved_chunks=[], linter_evidence=None)
+        if result.get("cross_verify"):
+            result["cross_verify"] = {
+                k: result["cross_verify"].get(k)
+                for k in ("status", "conflict_detected")
+            }
+    return result
+
+
+def scoped_graph(graph):
+    nodes = [
+        dict(n, snippet=None, location_ref=None, meta={})
+        for n in graph["nodes"]
+        if n["kind"]
+        in {
+            "requirement",
+            "openapi_op",
+            "contract_operation",
+            "operation",
+            "test_case",
+            "finding",
+            "attempt",
+            "execution_attempt",
+        }
+    ]
+    ids = {n["id"] for n in nodes}
+    edges = [
+        e
+        for e in graph["edges"]
+        if e["source"] in ids and e["target"] in ids and not e.get("chunk_id")
+    ]
+    broken = [
+        dict(link, candidate_chunk_ids=[])
+        for link in graph["broken_links"]
+        if link["source_node_id"] in ids
+        and link.get("target_node_id") in (ids | {None})
+        and link["type"] not in ("op_unimplemented", "route_undocumented")
+    ]
+    return dict(
+        graph,
+        nodes=nodes,
+        edges=edges,
+        broken_links=broken,
+        stats=compute_stats(nodes, edges, broken),
+        observation_boundary=BOUNDARY,
+        code_location=None,
+    )

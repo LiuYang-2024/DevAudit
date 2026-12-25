@@ -1,4 +1,5 @@
 import asyncio
+import os
 import json
 import re
 import secrets
@@ -24,6 +25,8 @@ from devaudit.application.schema import (
     Consent,
     Download,
     Evaluation,
+    Exchange,
+    RuleAction,
     Filter,
     GraphQuery,
     History,
@@ -42,8 +45,16 @@ from devaudit.domain.safety import Problem, canonical, require
 from .attachments import attachment
 
 PREFIX = "/api/v1"
-DIST = Path(__file__).resolve().parents[4] / "frontend" / "dist"
+DIST = Path(
+    os.getenv(
+        "DEVAUDIT_FRONTEND_DIST",
+        Path(__file__).resolve().parents[4] / "frontend" / "dist",
+    )
+)
 ROUTES = {
+    36: ("GET", "/projects/{project_id}/memory-rules"),
+    37: ("POST", "/projects/{project_id}/memory-rules/{rule_id}"),
+    38: ("POST", "/projects/{project_id}/login-exchange"),
     12: ("GET", "/ai-profiles/detect-local"),
     14: ("PUT", "/ai-routing"),
     30: ("GET", "/projects/{project_id}/compare"),
@@ -81,6 +92,8 @@ ROUTES = {
     35: ("GET", "/batches/{batch_id}/e2e-artifacts/{artifact_id}"),
 }
 BODY = {
+    37: RuleAction,
+    38: Exchange,
     14: Routing,
     32: Evaluation,
     2: Config,
@@ -169,6 +182,8 @@ def input_for(op, raw, request):
     inspect = value.copy()
     if op == 7:
         inspect.pop("value", None)
+    if op == 38:
+        inspect.pop("login_ref", None)
     if op not in (2, 4):
         require(request.app.state.service.cleaner.clean(inspect) == inspect)
     return value if op == 10 else BODY[op].model_validate(value)
@@ -181,7 +196,7 @@ def parse_query(op, r):
             require(params["only_broken"] in ("true", "false"))
             params["only_broken"] = params["only_broken"] == "true"
         return GraphQuery.model_validate(params)
-    if op in (1, 8, 21, 16, 29, 30, 33, 34):
+    if op in (1, 8, 21, 16, 29, 30, 33, 34, 36):
         if op == 16:
             for flag in ("include_payload", "download"):
                 if flag in params:
@@ -214,7 +229,13 @@ def parse_query(op, r):
     require(not params)
 
 
-def perform(s, op, rid, key, data, query):
+def perform(s, op, rid, key, data, query, rule_id=None):
+    if op == 36:
+        return s.rules(rid, query)
+    if op == 37:
+        return s.manage(rid, rule_id, key, data)
+    if op == 38:
+        return s.login(rid, key, data)
     if op == 12:
         return s.transport.detect()
     if op == 14:
@@ -279,7 +300,13 @@ def endpoint(op):
             require(bool(pv) and ID.fullmatch(pv))
         rid = next(iter(request.path_params.values()), None)
         key = request.headers.get("idempotency-key")
-        if op in (2, 9, 15, 17, 20, 23, 25, 26, 32):
+        if op >= 36 and "origin" in request.headers:
+            require(
+                request.headers.getlist("origin")
+                == ["http://" + request.headers["host"].lower()],
+                *ORIGIN,
+            )
+        if op in (2, 9, 15, 17, 20, 23, 25, 26, 32, 37, 38):
             require(
                 len(request.headers.getlist("idempotency-key")) == 1
                 and key
@@ -306,11 +333,13 @@ def endpoint(op):
                     "Content-Security-Policy": "default-src 'none'; sandbox",
                 },
             )
-        result = await run_in_threadpool(perform, s, op, rid, key, data, query)
+        result = await run_in_threadpool(
+            perform, s, op, rid, key, data, query, request.path_params.get("rule_id")
+        )
         if op in (27, 29) or op == 16 and query.download:
-            return attachment(op, rid, s.cleaner.clean(result), query)
+            return attachment(op, rid, s.cleaner.clean(result), query, s.cleaner)
         return JSONResponse(
-            s.cleaner.clean(result),
+            result if op in (7, 38) else s.cleaner.clean(result),
             status_code={
                 2: 201,
                 9: 201,
@@ -326,6 +355,7 @@ def endpoint(op):
 
 
 def create_api(service, port, token, code, lifespan=None):
+    service.management_port = port
     gate = Gate(port, token, code)
     service.cleaner.remember(token, code)
     app = FastAPI(

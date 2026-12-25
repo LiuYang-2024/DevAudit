@@ -96,8 +96,7 @@ def build_e2e_plan(service, c):
             "target_url": target_url,
             "enabled": False,
             "probes": [
-                pick(p, "probe_id kind path role is_mutating selected")
-                for p in probes
+                pick(p, "probe_id kind path role is_mutating selected") for p in probes
             ],
         }
     )
@@ -144,6 +143,8 @@ def plan_digest(b, cases):
         b["input_snapshot_json"],
         "mode environment target_base_url allowed_methods auth_profiles strict_offline blocking_policy",
     )
+    if b["input_snapshot_json"].get("blackbox_policy"):
+        policy["blackbox_policy"] = b["input_snapshot_json"]["blackbox_policy"]
     value = [policy, sorted(cases, key=lambda x: x["id"])]
     runtime = b["runtime_json"] or {}
     extension = runtime.get("fuzz_plan", {})
@@ -487,7 +488,8 @@ class Plans(Reports):
                     require(
                         bool(request.e2e_probe_ids)
                         and set(request.e2e_probe_ids) <= valid_ids
-                        and len(request.e2e_probe_ids) == len(set(request.e2e_probe_ids)),
+                        and len(request.e2e_probe_ids)
+                        == len(set(request.e2e_probe_ids)),
                         "INVALID_INPUT",
                         400,
                         "E2E 探针列表无效",
@@ -511,7 +513,9 @@ class Plans(Reports):
                 )
                 runtime["e2e_plan"] = updated_e2e
             elif e2e_plan is not None:
-                probes = [dict(p, selected=False) for p in (e2e_plan.get("probes") or [])]
+                probes = [
+                    dict(p, selected=False) for p in (e2e_plan.get("probes") or [])
+                ]
                 updated_e2e = dict(e2e_plan, enabled=False, probes=probes)
                 updated_e2e["e2e_digest"] = digest(
                     {
@@ -567,9 +571,7 @@ class Plans(Reports):
         if request.confirm_fuzz:
             require(extension == proposal(b, cases, True), "PROJECT_POLICY_VIOLATION")
             require(not any(risk(x) for x in selected), "PROJECT_POLICY_VIOLATION")
-        selected_e2e = [
-            p for p in (e2e_plan.get("probes") or []) if p.get("selected")
-        ]
+        selected_e2e = [p for p in (e2e_plan.get("probes") or []) if p.get("selected")]
         if request.confirm_e2e:
             require(
                 e2e_plan.get("available")

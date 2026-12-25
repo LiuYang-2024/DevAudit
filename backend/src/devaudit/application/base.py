@@ -1,6 +1,7 @@
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from uuid import uuid4
+from threading import Lock
 
 from devaudit.domain.safety import Problem, digest, require
 
@@ -44,6 +45,8 @@ def request_digest(op, body):
     # Keep old successful receipts replayable across the schema upgrade.
     if op == 2:
         cleaned = body.copy()
+        if cleaned.get("blackbox_policy") is None:
+            cleaned.pop("blackbox_policy", None)
         if cleaned.get("manual_api_doc_path") is None:
             cleaned.pop("manual_api_doc_path", None)
         if cleaned.get("retrieval_config") == {
@@ -108,6 +111,8 @@ class Context:
         self.cleaner = cleaner
         self.schedule = schedule
         self.transport = transport
+        self.rate_lock = Lock()
+        self.next_send = {}
         self.workflow = workflow
         self.chunker = chunker
         self.graph_engine = graph_engine
@@ -170,6 +175,7 @@ class Context:
                 20: 202,
                 32: 202,
                 23: 200,
+                37: 200,
             }[op],
             response_body_json=result,
             batch_id=bid,

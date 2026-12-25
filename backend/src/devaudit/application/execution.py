@@ -9,6 +9,7 @@ from devaudit.domain.verdict import MATCH, blocking
 
 from .base import now, uid
 from .models import Models
+from .transport import Requests
 from .plans import (
     MAX_E2E_PROBES,
     auth_for,
@@ -33,6 +34,15 @@ def dynamic_evidence(b, case, attempt, scope, payload):
         role=role,
         build_consistency=build,
     )
+    if b["input_snapshot_json"].get("mode") == "blackbox":
+        payload.update(code_location=None, locations=[], retrieved_chunks=[])
+        if build == MATCH:
+            return dict(
+                evidence_payload_json=payload,
+                evidence_scope=scope,
+                location_ref=f"{operation} [role={role}]",
+                symbol_aligned=None,
+            )
     if build != MATCH:
         payload["code_location"] = None
     return dict(
@@ -93,7 +103,11 @@ def reconcile_dynamic(tx, b, cases, attempts):
         severity = "Info" if passed else "High"
         category = "impl_defect" if failed else "unverified"
         verdict_val = (
-            "pass" if passed else "fail_confirmed" if failed else "insufficient_evidence"
+            "pass"
+            if passed
+            else "fail_confirmed"
+            if failed
+            else "insufficient_evidence"
         )
         tx.insert(
             "findings",
@@ -111,7 +125,9 @@ def reconcile_dynamic(tx, b, cases, attempts):
             location_ref=f"{route_path} [role={role}]",
             path_valid=True,
             symbol_aligned=None,
-            evidence_support="supported_by_fact" if (passed or failed) else "unverified_semantic",
+            evidence_support="supported_by_fact"
+            if (passed or failed)
+            else "unverified_semantic",
             evidence_verified=bool(passed or failed),
             evidence_payload_json={
                 "check": "e2e",
@@ -124,7 +140,9 @@ def reconcile_dynamic(tx, b, cases, attempts):
                 "build_consistency": build,
                 "e2e_evidence": e2e_evidence,
             },
-            next_action="保留脱敏截图依据" if passed else "核对前端登录/路由错误与脱敏截图",
+            next_action="保留脱敏截图依据"
+            if passed
+            else "核对前端登录/路由错误与脱敏截图",
             created_at=now(),
         )
     boundary = [
@@ -206,7 +224,9 @@ def reconcile_dynamic(tx, b, cases, attempts):
                 batch_id=b["id"],
                 checkpoint_id=f"{case['source_ref']}:boundary:{pname}",
                 req_id=req_id,
-                title="分页输入校验" if pname == "page" else f"查询参数 {pname} 边界校验",
+                title="分页输入校验"
+                if pname == "page"
+                else f"查询参数 {pname} 边界校验",
                 category="impl_defect",
                 severity="High",
                 is_blocking=True,
@@ -239,7 +259,7 @@ def reconcile_dynamic(tx, b, cases, attempts):
         for case in rows:
             result = last.get(case["id"], {})
             checks = result.get("assertion_details_json")
-            if not checks:
+            if not checks or "original_passed" not in checks:
                 continue
             passed = checks["original_passed"] and result["exec_status"] == "PASSED"
             failed = (
@@ -402,7 +422,7 @@ def verdict_for(case, status, content_type, raw):
     )
 
 
-class Execution(Models):
+class Execution(Requests, Models):
     def validate_approval(self, tx, b):
         bid = b["id"]
         cases = tx.rows("test_cases", batch_id=bid)
@@ -468,7 +488,9 @@ class Execution(Models):
                 if row["exec_status"] == "PENDING":
                     conflict(
                         not row["dispatched_at"]
-                        and (row["assertion_details_json"] or {}).get("e2e_probe", {}).get("probe_id")
+                        and (row["assertion_details_json"] or {})
+                        .get("e2e_probe", {})
+                        .get("probe_id")
                         == probe["probe_id"]
                     )
         for row in [*regular, *extra]:
@@ -563,7 +585,11 @@ class Execution(Models):
             c = b["input_snapshot_json"]
             e2e_cfg = c.get("e2e_config") or {}
             e2e_plan = (b["runtime_json"] or {}).get("e2e_plan") or {}
-            target_url = e2e_plan.get("target_url") or c.get("frontend_url") or c.get("target_base_url")
+            target_url = (
+                e2e_plan.get("target_url")
+                or c.get("frontend_url")
+                or c.get("target_base_url")
+            )
             role = probe.get("role") or row["role"]
             credential = None
             if auth:
@@ -607,7 +633,9 @@ class Execution(Models):
                 save_payload = {
                     "exec_status": exec_status,
                     "actual_status": actual_status,
-                    "duration_ms": int(res.get("duration_ms", int((monotonic() - p_start) * 1000))),
+                    "duration_ms": int(
+                        res.get("duration_ms", int((monotonic() - p_start) * 1000))
+                    ),
                     "sanitized_request_json": {
                         "method": "GET",
                         "path": probe.get("path", "/"),
@@ -711,11 +739,16 @@ class Execution(Models):
             return b, row, case
 
     async def run_role(self, bid, role):
+        with self.vault.lease():
+            await self.run_leased_role(bid, role)
+
+    async def run_leased_role(self, bid, role):
         while claim := self.claim_target(bid, role):
             b, row, case = claim
             auth = auth_for(b, role)
             path = render_path(case)
             start = monotonic()
+            summary = dict(send_count=0, first_status=None, refresh="none", error=None)
             try:
                 key = (
                     self.vault.get(
@@ -738,8 +771,8 @@ class Execution(Models):
                         path += "?" + sample["param"] + "=" + str(sample["value"])
                     elif sample.get("page") is not None:
                         path += "?page=" + str(sample["page"])
-                response = await self.transport.target(
-                    b["input_snapshot_json"]["target_base_url"], case, path, auth, key
+                response = await self.send_target(
+                    b, row, case, path, auth, key, summary
                 )
                 result = verdict_for(case, *response)
                 if extra:
@@ -752,7 +785,11 @@ class Execution(Models):
                     result["assertion_details_json"].update(
                         sample=sample, engine="schemathesis"
                     )
-            except Exception:
+            except Exception as error:
+                summary["error"] = getattr(error, "body", {}).get(
+                    "code",
+                    "TIMEOUT" if isinstance(error, TimeoutError) else "NETWORK_ERROR",
+                )
                 result = dict(
                     exec_status="UNKNOWN_OUTCOME"
                     if row["is_mutating"]
@@ -765,6 +802,13 @@ class Execution(Models):
                 ),
                 duration_ms=int((monotonic() - start) * 1000),
             )
+            if b["input_snapshot_json"].get("mode") == "blackbox" or (
+                auth and auth.get("login_exchange")
+            ):
+                summary["elapsed_ms"] = result["duration_ms"]
+                result.setdefault("assertion_details_json", {})["transport_summary"] = (
+                    summary
+                )
             self.save_result(bid, row, result)
 
     def save_result(self, bid, row, result):
@@ -782,6 +826,16 @@ class Execution(Models):
             )
             if result["exec_status"] == "UNKNOWN_OUTCOME":
                 settle_attempts(tx, b, interrupt=False)
+                for pending in tx.rows(
+                    "execution_attempts", batch_id=bid, exec_status="PENDING"
+                ):
+                    tx.update(
+                        "execution_attempts",
+                        {"id": pending["id"], "exec_status": "PENDING"},
+                        exec_status="CANCELLED",
+                        finished_at=now(),
+                        error_code="UNKNOWN_OUTCOME",
+                    )
             streak = 0
             rows = tx.rows("execution_attempts", batch_id=bid, role=row["role"])
             for attempt in rows:

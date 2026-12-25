@@ -2,6 +2,7 @@ from time import monotonic
 
 from devaudit.domain.safety import conflict, digest, require
 
+from .login import Login
 from .base import Context, now, pick, uid
 from .schema import FINAL, Profile
 
@@ -63,11 +64,7 @@ def encode_m3_config(c):
     linter_enabled = bool(c.get("linter_enabled", False))
     e2e_cfg = c.get("e2e_config") or DEFAULT_E2E
     cv_cfg = c.get("cross_verify_config") or DEFAULT_CROSS_VERIFY
-    if (
-        not linter_enabled
-        and e2e_cfg == DEFAULT_E2E
-        and cv_cfg == DEFAULT_CROSS_VERIFY
-    ):
+    if not linter_enabled and e2e_cfg == DEFAULT_E2E and cv_cfg == DEFAULT_CROSS_VERIFY:
         return None
     return {
         "linter_enabled": linter_enabled,
@@ -96,7 +93,7 @@ def referenced(b, mid):
     )
 
 
-class Projects(Context):
+class Projects(Login, Context):
     @property
     def eval_pid(self):
         return "suite_" + digest(self.workspace)[:32]
@@ -224,6 +221,8 @@ class Projects(Context):
             else "disabled",
         )
         c.update({k: inputs[column(k)] for k in ARRAYS})
+        if inputs.get("blackbox_policy_json") is not None:
+            c["blackbox_policy"] = inputs["blackbox_policy_json"]
         return c, inputs["probe_json"] or {}
 
     def view_project(self, tx, pid):
@@ -269,6 +268,16 @@ class Projects(Context):
             with self.store.transaction() as tx:
                 self.project(tx, pid)
         c = self.inputs.aliases(body)
+        for profile in c["auth_profiles"]:
+            if not profile.get("login_exchange"):
+                profile.pop("login_exchange", None)
+            elif profile["login_exchange"]["inject_as"] == "bearer":
+                profile["login_exchange"].pop("inject_name", None)
+        if (
+            c.get("blackbox_policy")
+            and c["blackbox_policy"].get("rate_limit_rps") is None
+        ):
+            c["blackbox_policy"].pop("rate_limit_rps", None)
         require(self.cleaner.clean(c) == c)
         with self.store.transaction(True) as tx:
             new = not pid
@@ -300,6 +309,13 @@ class Projects(Context):
                 tx.update("projects", {"id": pid}, **fields)
             self.model(tx, c)
             for a in c["auth_profiles"]:
+                if not new and not a.get("login_exchange"):
+                    prior = next(
+                        (x for x in old["auth_profiles"] if x["role"] == a["role"]),
+                        None,
+                    )
+                    require(not prior or not prior.get("login_exchange"))
+                self.check_binding(c, old, a)
                 role, ref = a["role"], a["secret_ref"]
                 require(
                     self.vault.owns(("target", self.workspace, pid, role), ref)
@@ -313,6 +329,7 @@ class Projects(Context):
                         "retrieval_config", DEFAULT_RETRIEVAL
                     ),
                     "m3_config_json": encode_m3_config(c),
+                    "blackbox_policy_json": c.get("blackbox_policy"),
                 }
             )
             if new:
@@ -327,6 +344,12 @@ class Projects(Context):
                 tx.update(
                     "project_inputs", {"project_id": pid}, probe_json=probes, **values
                 )
+            for previous in old.get("auth_profiles", []):
+                if (
+                    previous.get("login_exchange")
+                    and previous not in c["auth_profiles"]
+                ):
+                    self.vault.remove_target(previous["secret_ref"])
             result = self.view_project(tx, pid)
             return (
                 self.receipt(tx, 2, self.workspace, key, body, result)
@@ -357,6 +380,19 @@ class Projects(Context):
     def secret(self, request):
         ref = request.secret_ref
         with self.store.transaction(True) as tx:
+            if request.scope == "login_exchange":
+                self.ordinary(request.project_id)
+                self.project(tx, request.project_id)
+                owner = (
+                    request.scope,
+                    self.workspace,
+                    request.project_id,
+                    request.role,
+                )
+                return dict(
+                    secret_ref=self.vault.put(owner, request.value.model_dump()),
+                    secret_mask="***",
+                )
             if request.scope == "ai":
                 owner = ("ai", self.workspace, request.ai_profile_id)
                 if request.ai_profile_id:
@@ -369,11 +405,27 @@ class Projects(Context):
                     pid = batch["project_id"]
                     ref = target_ref(batch["input_snapshot_json"], request.role)
                     conflict(ref and ref.startswith("session:"))
+                    frozen = batch["input_snapshot_json"]
+                    conflict(
+                        frozen["target_base_url"]
+                        and frozen["target_base_url"] == frozen["base_url"]
+                    )
+                    if self.vault.bindings.get(ref):
+                        conflict(
+                            self.vault.bindings[ref][0] == frozen["target_base_url"]
+                        )
+                    self.vault.unbind(ref)
                 else:
                     self.ordinary(pid)
                     config, _ = self.current(tx, pid)
                     if ref:
                         conflict(target_ref(config, request.role) == ref)
+                        conflict(
+                            not any(
+                                a.get("login_exchange") and a["secret_ref"] == ref
+                                for a in config["auth_profiles"]
+                            )
+                        )
                 owner = ("target", self.workspace, pid, request.role)
             result = {
                 "secret_ref": self.vault.put(owner, request.value, ref),

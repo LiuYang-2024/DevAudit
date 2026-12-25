@@ -177,6 +177,10 @@ def main(argv=None):
     target.add_argument("--batch")
     target.add_argument("--older-than-days", type=int)
     clean.add_argument("--dry-run", action="store_true")
+    blind = commands.add_parser("blind")
+    blind.add_argument("--root", type=Path, required=True)
+    blind.add_argument("--out", type=Path, required=True)
+    blind.add_argument("--sample-id", required=True)
     bench = commands.add_parser("eval")
     bench.add_argument("--suite", choices=["demo-report-app"], required=True)
     bench.add_argument(
@@ -189,6 +193,11 @@ def main(argv=None):
     try:
         with SafeErrors():
             args = parser.parse_args(argv)
+            if args.action == "blind":
+                from .application.blind import run
+                from .infrastructure.blind import Sample
+
+                return run(Sample(args.root, args.out), args.sample_id)
             with single_writer(args.database):
                 return dispatch(args)
     except Problem as exc:

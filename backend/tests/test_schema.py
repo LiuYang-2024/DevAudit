@@ -20,7 +20,7 @@ def test_migration(env):
                     "select name,sql from sqlite_master where type='index' and sql is not null"
                 )
             )
-            assert len(tables) == 19 and len(indexes) == 23
+            assert len(tables) == 20 and len(indexes) == 25
             assert "code_chunks" in tables and "batch_graphs" in tables
             assert "e2e_artifacts" in tables
             assert (
