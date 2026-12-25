@@ -68,17 +68,24 @@ export function Overview() {
           const { config, routing } = await api.project(p)
           if (!live()) return
           const models =
-            config.strict_offline && config.ai_provider_mode === 'byom_api'
+            config.strict_offline &&
+            (config.ai_provider_mode === 'byom_api' ||
+              !!config.retrieval_config?.code_rag_enabled ||
+              !!routing?.routes.embedding)
               ? await collect(api.profiles, authSignal)
               : []
           const model = models.find((m) => m.id === config.ai_profile_id)
           if (
             config.strict_offline &&
-            config.ai_provider_mode === 'byom_api' &&
             routing &&
-            Object.values(routing.effective).some(
-              (id) => id && !models.some((m) => m.id === id && compatible(m, true)),
-            )
+            (config.ai_provider_mode === 'byom_api'
+              ? Object.values(routing.effective).some(
+                  (id) => id && !models.some((m) => m.id === id && compatible(m, true)),
+                )
+              : !!(
+                  routing.routes.embedding &&
+                  !models.some((m) => m.id === routing.routes.embedding && compatible(m, true))
+                ))
           )
             throw new ApiError(400, {
               code: 'STRICT_OFFLINE_CONFLICT',

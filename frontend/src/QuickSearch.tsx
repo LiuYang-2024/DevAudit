@@ -62,7 +62,7 @@ function Results({ navigate }: { navigate: (href: string) => void }) {
         value={q}
         role="combobox"
         aria-label="搜索当前工作区已加载内容"
-        placeholder="搜索项目、批次、发现或设置"
+        placeholder="搜索项目、批次、图谱、发现或设置"
         aria-expanded
         aria-controls="matches"
         aria-activedescendant={active >= 0 ? 'option-' + active : undefined}

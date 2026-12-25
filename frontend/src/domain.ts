@@ -10,6 +10,7 @@ import type {
   Status,
   SelfCheck,
   Category,
+  RetrievalConfig,
 } from './types.ts'
 export const modes: Record<Mode, string> = {
   whitebox: '白盒',
@@ -48,6 +49,23 @@ export const categories: Record<Category, string> = {
 }
 export const readonlyMethods: Method[] = ['GET', 'HEAD', 'OPTIONS']
 export const methods: Method[] = [...readonlyMethods, 'POST', 'PUT', 'PATCH', 'DELETE']
+export const defaultRetrievalConfig: Required<RetrievalConfig> = {
+  code_rag_enabled: false,
+  graph_rag_enabled: false,
+  top_k: 5,
+}
+export function normalizeRetrieval(rc?: RetrievalConfig): Required<RetrievalConfig> {
+  const top = rc?.top_k
+  return {
+    code_rag_enabled: !!rc?.code_rag_enabled,
+    graph_rag_enabled: !!rc?.graph_rag_enabled,
+    top_k:
+      typeof top === 'number' && Number.isSafeInteger(top) && top >= 1 && top <= 20 ? top : 5,
+  }
+}
+export function supportsCodeRag(c: Pick<Config, 'mode' | 'source_dir'>) {
+  return c.mode !== 'blackbox' && !!c.source_dir?.trim()
+}
 export function draft(c: Config = { name: '', version_ref: '', mode: 'whitebox' }): Config {
   return {
     environment: 'local',
@@ -62,6 +80,7 @@ export function draft(c: Config = { name: '', version_ref: '', mode: 'whitebox' 
       blocking_category_overrides: {},
       ...c.blocking_policy,
     },
+    retrieval_config: normalizeRetrieval(c.retrieval_config),
   }
 }
 
@@ -100,6 +119,13 @@ export function serialize(c: Config, rows = samples(c)): Config {
   if (c.environment !== 'prod') delete result.confirm_prod
   if (!result.base_url || loopback(result.base_url)) delete result.confirm_remote
   if (!c.ai_provider_mode || c.ai_provider_mode === 'disabled') result.ai_profile_id = null
+  if (c.retrieval_config) {
+    const rc = normalizeRetrieval(c.retrieval_config)
+    result.retrieval_config = {
+      ...rc,
+      code_rag_enabled: rc.code_rag_enabled && supportsCodeRag(result),
+    }
+  }
   return result
 }
 export function validRoot(raw = '') {
@@ -226,6 +252,13 @@ export function validate(c: Config, rows: SampleRow[], profiles: Profile[]): Iss
   }
   if (c.ai_provider_mode && c.ai_provider_mode !== 'disabled' && !model)
     add('ai_profile_id', '请选择有效模型配置或纯规则', 2)
+  if (c.retrieval_config?.code_rag_enabled && !supportsCodeRag(c))
+    add('code_rag_enabled', '黑盒或无源码目录不支持代码分块，请关闭 Code RAG 或补充源码目录', 2)
+  if (c.retrieval_config?.top_k !== undefined) {
+    const k = c.retrieval_config.top_k
+    if (!Number.isSafeInteger(k) || k < 1 || k > 20)
+      add('top_k', 'Top-K 召回上限须为 1–20 的整数', 2)
+  }
   return errors.sort((a, b) => a.step - b.step)
 }
 
@@ -258,6 +291,8 @@ export function capabilities(c: Config, hasBuild: boolean, hasSamples: boolean) 
   else gaps.push('手工 MD 等待 OpenAPI 或源码')
   if (c.ai_provider_mode !== 'disabled' && c.ai_profile_id) can.push('模型辅助分析（须授权）')
   else untested.push('跳过 AI 语义分析与用例生成')
+  if (c.retrieval_config?.code_rag_enabled && supportsCodeRag(c)) can.push('Code RAG（词法/AST）')
+  if (c.retrieval_config?.graph_rag_enabled) can.push('GraphRAG 断链追踪')
   if (staticOnly) {
     untested.push('纯静态零动态，未验证运行表现')
     conditional = true

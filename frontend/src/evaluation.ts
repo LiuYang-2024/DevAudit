@@ -1,14 +1,16 @@
-import type { Experiment, Run, RunInput, Profile, Metric } from './types.ts'
+import type { Experiment, Run, RunInput, Profile, Metric, M2Metric } from './types.ts'
 import { compatible } from './domain.ts'
 
-export const experiments: Experiment[] = ['E0-static', 'E0', 'E1', 'E1b']
-export const usesModel = (mode: Experiment) => mode === 'E1' || mode === 'E1b'
+export const experiments: Experiment[] = ['E0-static', 'E0', 'E1', 'E1b', 'E2', 'E3']
+export const usesModel = (mode: Experiment) =>
+  mode === 'E1' || mode === 'E1b' || mode === 'E2' || mode === 'E3'
 export function allowed(mode: Experiment, model: Profile, offline: boolean) {
   return (
     usesModel(mode) &&
     compatible(model, offline) &&
     (model.provider_mode === 'byom_api' ||
-      (mode === 'E1b' && model.provider_mode === 'local_cli_agent'))
+      ((mode === 'E1b' || mode === 'E2' || mode === 'E3') &&
+        model.provider_mode === 'local_cli_agent'))
   )
 }
 export function runInput(
@@ -49,6 +51,23 @@ export function displayMetric(run: Run, key: Metric, common = false) {
   if (value === undefined || !Number.isFinite(value)) return '暂无数据'
   return (count ? value + ' 次' : (value * 100).toFixed(2) + '%') + unit
 }
+export const m2Metrics: Record<M2Metric, string> = {
+  cross_file_recall_at_k: '跨文件 Top-K 召回率',
+  broken_link_precision: '断链识别精确率',
+  broken_link_recall: '断链识别召回率',
+  rag_fp_suppression_rate: '跨文件/中间件防误报抑制率',
+}
+export const m2MetricKeys = Object.keys(m2Metrics) as M2Metric[]
+export function displayM2Metric(run: Run, key: M2Metric) {
+  const source = run.m2_metrics
+  if (!source) return '暂无数据'
+  const part = run.m2_breakdown?.[key]
+  const value = source[key]
+  const unit = part ? ' (' + part.numerator + '/' + part.denominator + ')' : ''
+  if (part?.denominator === 0 || value === null) return '不适用' + unit
+  if (value === undefined || !Number.isFinite(value)) return '暂无数据'
+  return (value * 100).toFixed(2) + '%' + unit
+}
 export function runScope(run: Run) {
   const s = run.experiment_snapshot_json
   return s.scope ?? s.execution_scope ?? null
@@ -81,7 +100,7 @@ export function canCompare(picks: Partial<Record<Experiment, Run>>, run: Run) {
     )
       return false
   }
-  const ref = picks.E0 ?? picks.E1 ?? picks.E1b
+  const ref = picks.E0 ?? picks.E1 ?? picks.E1b ?? picks.E2 ?? picks.E3
   if (ref && run.experiment !== 'E0-static' && cohort(ref) !== cohort(run)) return false
   return true
 }

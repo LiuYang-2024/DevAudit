@@ -1,10 +1,91 @@
-import type { Routes, NodeName, Batch, Preview } from './types.ts'
+import type { Routes, NodeName, Batch, Preview, Config, Profile, ProfileInput, Routing } from './types.ts'
+import { compatible, localModel, supportsCodeRag } from './domain.ts'
+
 export const nodes: NodeName[] = ['embedding', 'alignment', 'test_gen', 'cross_verify']
 export const emptyRoutes: Routes = {
   embedding: null,
   alignment: null,
   test_gen: null,
   cross_verify: null,
+}
+
+export function routeCompatible(node: NodeName, profile: ProfileInput, offline: boolean) {
+  if (!compatible(profile, offline)) return false
+  if (node === 'embedding')
+    return profile.provider_mode === 'disabled' || profile.provider_mode === 'byom_api'
+  return true
+}
+
+export interface EmbeddingConflict {
+  profileId: string
+  label: string
+}
+
+export function embeddingConflict(
+  config: Pick<Config, 'strict_offline'>,
+  routing: Routing | undefined,
+  profiles: Profile[],
+): EmbeddingConflict | null {
+  if (!config.strict_offline) return null
+  const id = routing?.routes.embedding
+  if (!id) return null
+  const profile = profiles.find((m) => m.id === id)
+  if (!profile) return { profileId: id, label: id }
+  if (profile.provider_mode === 'disabled' || localModel(profile)) return null
+  return { profileId: id, label: profile.label || id }
+}
+
+export function fallbackEmbeddingRoutes(routing: Routing): Routes {
+  return { ...routing.routes, embedding: null }
+}
+
+export interface RetrievalPreview {
+  modeText: string
+  externalNotice: string
+}
+
+export function retrievalModePreview(
+  config: Pick<Config, 'mode' | 'source_dir' | 'strict_offline' | 'ai_profile_id' | 'retrieval_config'>,
+  routing: Routing | undefined,
+  profiles: Profile[],
+): RetrievalPreview {
+  const codeRag = !!config.retrieval_config?.code_rag_enabled && supportsCodeRag(config)
+  const graphRag = !!config.retrieval_config?.graph_rag_enabled
+  if (!codeRag && !graphRag) {
+    return { modeText: '未启用（默认关闭，保持原有审查路径）', externalNotice: '' }
+  }
+  if (!codeRag && graphRag) {
+    return {
+      modeText: '仅轻量 GraphRAG（纯本地 SQLite + NetworkX 确定性图谱）',
+      externalNotice: '',
+    }
+  }
+  const explicitId = routing?.routes.embedding
+  const effId = explicitId !== undefined ? (explicitId ?? routing?.effective.embedding) : null
+  const effProfile = effId ? profiles.find((m) => m.id === effId) : undefined
+  if (effProfile && effProfile.provider_mode === 'byom_api') {
+    if (localModel(effProfile)) {
+      return {
+        modeText: '本机混合检索（词法/AST + 本机回环 Embedding，无云转发）',
+        externalNotice: '',
+      }
+    }
+    if (config.strict_offline) {
+      return {
+        modeText: '严格离线冲突：embedding 绑定了外部模型，请先回退纯本地词法检索',
+        externalNotice: '',
+      }
+    }
+    return {
+      modeText: '外部 Embedding 混合检索（' + effProfile.label + '）',
+      externalNotice:
+        '外发向量化将纳入 D2 单批隐私授权清单，拒绝授权时自动回退纯本地词法检索。',
+    }
+  }
+  return {
+    modeText: '纯本地词法/AST 检索（100% 离线可用）',
+    externalNotice: '',
+  }
 }
 
 export function disclosed(preview: Preview, b?: Batch) {

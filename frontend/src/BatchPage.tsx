@@ -11,6 +11,7 @@ import { Workbench } from './Workbench.tsx'
 import { Privacy } from './Privacy.tsx'
 import { PlanPage } from './PlanPage.tsx'
 import { ReportPage } from './ReportPage.tsx'
+import { GraphPage } from './GraphPage.tsx'
 
 export function BatchPage({
   p,
@@ -18,12 +19,14 @@ export function BatchPage({
   tab,
   finding,
   page,
+  focus,
 }: {
   finding?: string
   page?: number
+  focus?: string
   p: string
   b: string
-  tab: 'workbench' | 'privacy' | 'plan' | 'report'
+  tab: 'workbench' | 'graph' | 'privacy' | 'plan' | 'report'
 }) {
   const [batch, setBatch] = useState<BatchDetail>()
   const [error, setError] = useState('')
@@ -66,7 +69,8 @@ export function BatchPage({
           forceRefresh.current ||
           old?.status !== next.status ||
           old?.version !== next.version ||
-          old?.report_revision !== next.report_revision
+          old?.report_revision !== next.report_revision ||
+          old?.graph_ready !== next.graph_ready
         )
           setEpoch((n) => n + 1)
         forceRefresh.current = false
@@ -202,6 +206,12 @@ export function BatchPage({
                     验收报告 · r{batch.report_revision}
                   </a>
                 )}
+                {batch.graph_ready && (
+                  <a className="btn" href={batchLink(p, b, 'graph')}>
+                    <Icon name="account_tree" />
+                    关系图谱
+                  </a>
+                )}
               </>
             )}
           </div>
@@ -275,6 +285,8 @@ export function BatchPage({
       </header>
       {work ? (
         <Workbench {...context} initial={finding} initialPage={page} />
+      ) : tab === 'graph' ? (
+        <GraphPage {...context} focus={focus} />
       ) : tab === 'privacy' ? (
         <Privacy {...context} key={batch.version} />
       ) : tab === 'plan' ? (

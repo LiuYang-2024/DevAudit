@@ -126,7 +126,7 @@ async function request(path: string, options: Options = {}) {
   })
   if (!response.ok) {
     const status = response.status
-    const resource = path.match(/^\/(projects|batches|findings)\/([\w-]+)$/)
+    const resource = path.match(/^\/(projects|batches|findings)\/([\w-]+)(?:\/graph)?$/)
     if (status === 404 && resource)
       index.remove(resource[1] as 'projects' | 'batches' | 'findings', resource[2])
     if (status === 401 || status === 403) {
@@ -234,6 +234,17 @@ export const api = {
   downloadCases: async (b: string) =>
     (await request(batch(b) + '/test-cases/export', { accept: 'application/zip' })).blob(),
   report: (b: string, signal?: AbortSignal) => json<T.Report>(batch(b) + '/report', { signal }),
+  graph: (b: string, query: T.GraphQuery = {}, signal?: AbortSignal) => {
+    const clean: T.GraphQuery = {}
+    if (query.kind) clean.kind = query.kind
+    if (query.only_broken !== undefined) clean.only_broken = query.only_broken
+    if (query.req_id?.trim()) clean.req_id = query.req_id.trim()
+    return json<T.BatchGraph>(batch(b) + '/graph', { query: clean, signal }).then((result) => {
+      if (!signal?.aborted && !authSignal.aborted && result.batch_id === b)
+        index.graphStatus(b, result.graph_ready)
+      return result
+    })
+  },
   batches: (p: string, query: T.Paging = {}, signal?: AbortSignal) =>
     json<T.Page<T.Side>>(project(p) + '/batches', { query, signal }),
   compare: (p: string, query: T.CompareQuery, signal?: AbortSignal) => {

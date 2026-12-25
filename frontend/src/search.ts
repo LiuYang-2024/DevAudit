@@ -1,7 +1,7 @@
 import type { ProjectRow, Batch, Finding, Page } from './types.ts'
 
 type Entry = {
-  kind: '项目' | '批次' | '发现' | '设置'
+  kind: '项目' | '批次' | '图谱' | '发现' | '设置'
   title: string
   hint: string
   href: string
@@ -29,6 +29,7 @@ export function shortcut(
 }
 export class SearchIndex {
   private entries = new Map<string, Entry>()
+  private graphReady = new Map<string, boolean>()
   private listeners = new Set<() => void>()
   private version = 0
   private enabled = true
@@ -46,17 +47,26 @@ export class SearchIndex {
   clear(lock = false) {
     this.enabled = !lock
     this.entries.clear()
+    this.graphReady.clear()
     this.update()
   }
   remove(kind: 'projects' | 'batches' | 'findings', id: string) {
     for (const [key, e] of this.entries) {
-      if ((kind === 'projects' ? e.project : kind === 'batches' ? e.batch : e.finding) === id)
+      if ((kind === 'projects' ? e.project : kind === 'batches' ? e.batch : e.finding) === id) {
+        if (e.batch && (kind === 'projects' || kind === 'batches')) this.graphReady.delete(e.batch)
         this.entries.delete(key)
+      }
     }
     this.update()
   }
-  private batchRow(project: string, b: Pick<Batch, 'batch_id' | 'status' | 'version_ref'>) {
+  private batchRow(
+    project: string,
+    b: Pick<Batch, 'batch_id' | 'status' | 'version_ref' | 'graph_ready'>,
+  ) {
     const batch = b.batch_id
+    if (b.graph_ready !== undefined) this.graphReady.set(batch, b.graph_ready)
+    const ready = this.graphReady.get(batch)
+    const graphLabel = ready === true ? '图谱就绪' : ready === false ? '图谱未就绪' : '关系图谱'
     this.entries.set('b' + batch, {
       kind: '批次',
       project,
@@ -65,6 +75,27 @@ export class SearchIndex {
       hint: [project, b.version_ref, b.status].join(' · '),
       href: '#/projects/' + project + '/batches/' + batch + '/workbench',
     })
+    this.entries.set('g' + batch, {
+      kind: '图谱',
+      project,
+      batch,
+      title: '关系图谱 · ' + batch,
+      hint: [project, b.version_ref, graphLabel, b.status].join(' · '),
+      href: '#/projects/' + project + '/batches/' + batch + '/graph',
+    })
+  }
+  graphStatus(batch: string, ready: boolean) {
+    if (!this.enabled) return
+    this.graphReady.set(batch, ready)
+    const existing = this.entries.get('g' + batch)
+    if (existing) {
+      const parts = existing.hint.split(' · ')
+      const label = ready ? '图谱就绪' : '图谱未就绪'
+      if (parts.length >= 3) parts[2] = label
+      else parts.push(label)
+      this.entries.set('g' + batch, { ...existing, hint: parts.join(' · ') })
+      this.update()
+    }
   }
   projects(rows: ProjectRow[]) {
     if (!this.enabled) return

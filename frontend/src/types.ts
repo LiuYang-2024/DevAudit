@@ -1,4 +1,4 @@
-// v0.3-M1b-frozen. IDs are opaque. Never serialize response objects as inputs.
+// v0.3-M2-frozen. IDs are opaque. Never serialize response objects as inputs.
 export interface Paging {
   page?: number
   page_size?: number
@@ -54,6 +54,23 @@ export interface Auth {
   header_name?: string
   secret_ref: string
 }
+export interface RetrievalConfig {
+  code_rag_enabled?: boolean
+  graph_rag_enabled?: boolean
+  top_k?: number
+}
+export type RetrievalMode =
+  | 'disabled'
+  | 'lexical_ast'
+  | 'local_hybrid'
+  | 'external_embedding'
+  | (string & {})
+export interface RetrievalConfigSnapshot {
+  code_rag_enabled: boolean
+  graph_rag_enabled: boolean
+  top_k: number
+  retrieval_mode?: RetrievalMode
+}
 export interface Config {
   name: string
   version_ref: string
@@ -65,6 +82,7 @@ export interface Config {
   confirm_remote?: boolean
   strong_build_check?: boolean
   blocking_policy?: Policy
+  retrieval_config?: RetrievalConfig
   source_dir?: string | null
   manual_api_doc_path?: string | null
   requirements_path?: string | null
@@ -104,7 +122,7 @@ export interface ProjectRow {
 export type Latest = Pick<
   Batch,
   'batch_id' | 'version_ref' | 'status' | 'version' | 'report_revision' | 'counts'
-> & { delivery_recommendation: Delivery | null }
+> & { delivery_recommendation: Delivery | null; graph_ready?: boolean }
 export type ProbeSource = 'auto' | 'declared_openapi' | 'runtime_openapi'
 export interface ContractProbe {
   operations: number
@@ -176,6 +194,8 @@ export interface Batch {
   counts: Counts
   error_code: string | null
   missing_roles?: string[]
+  retrieval_config?: RetrievalConfigSnapshot
+  graph_ready?: boolean
 }
 export interface ExportState {
   readonly_export_eligible: boolean
@@ -281,6 +301,18 @@ export type ReviewInput = { reason: string } & (
 export type ReviewResult =
   | { report_revision: number; delivery_recommendation: Delivery }
   | { report_revision: null; resolved_attempt_id: string; batch_status: 'CANCELLED' | 'FAILED' }
+export interface RetrievedChunk {
+  chunk_id: string
+  file_path: string
+  symbol_name?: string | null
+  chunk_kind?: string | null
+  start_line: number
+  end_line: number
+  score: number
+  match_mode?: string
+  summary: string | null
+  purged?: boolean
+}
 export interface Evidence extends Finding {
   locations?: Location[]
   requirement: string | null
@@ -289,6 +321,8 @@ export interface Evidence extends Finding {
   exchange: JsonObject | null
   attempts_summary: Attempt[]
   reviews: Review[]
+  retrieved_chunks?: RetrievedChunk[]
+  graph_node_id?: string | null
 }
 export interface Expected {
   expected_statuses: number[]
@@ -443,7 +477,88 @@ export interface Comparison {
   counts: Record<Kind, number>
   changes: Page<Change>
 }
-export type Experiment = 'E0-static' | 'E0' | 'E1' | 'E1b'
+export type GraphNodeKind =
+  | 'requirement'
+  | 'openapi_op'
+  | 'code_route'
+  | 'code_symbol'
+  | 'test_case'
+  | 'finding'
+export type GraphEdgeRelation =
+  | 'DECLARES_OP'
+  | 'IMPLEMENTS_OP'
+  | 'DEPENDS_ON'
+  | 'TESTED_BY'
+  | 'EVIDENCES'
+  | 'RETRIEVED_FOR'
+export type GraphEdgeOrigin = 'deterministic' | 'retrieved'
+export type BrokenLinkType =
+  | 'req_unmapped'
+  | 'op_unimplemented'
+  | 'route_undocumented'
+  | 'restricted_untested'
+  | 'route_untested'
+  | 'finding_unverified'
+export interface GraphNode {
+  id: string
+  kind: GraphNodeKind
+  label: string
+  req_id: string | null
+  location_ref: string | null
+  snippet: string | null
+  has_broken_link: boolean
+  finding_id: string | null
+  meta?: JsonObject
+}
+export interface GraphEdge {
+  id: string
+  source: string
+  target: string
+  relation: GraphEdgeRelation | (string & {})
+  origin: GraphEdgeOrigin
+  score: number | null
+  chunk_id: string | null
+}
+export interface BrokenLink {
+  id: string
+  type: BrokenLinkType | (string & {})
+  source_node_id: string
+  target_node_id: string | null
+  req_id: string | null
+  reason: string
+  recommended_action: string
+  related_finding_ids: string[]
+  candidate_chunk_ids: string[]
+}
+export interface GraphStats {
+  nodes_by_kind: Record<GraphNodeKind, number>
+  edges_by_origin: Record<GraphEdgeOrigin, number>
+  broken_by_type: Record<string, number>
+}
+export interface GraphQuery {
+  kind?: GraphNodeKind
+  only_broken?: boolean
+  req_id?: string
+}
+export interface BatchGraph {
+  batch_id: string
+  graph_ready: boolean
+  purged: boolean
+  reason: string | null
+  retrieval_config?: RetrievalConfigSnapshot | null
+  nodes: GraphNode[]
+  edges: GraphEdge[]
+  broken_links: BrokenLink[]
+  stats: GraphStats
+}
+export type Experiment = 'E0-static' | 'E0' | 'E1' | 'E1b' | 'E2' | 'E3'
+export type M2Metric =
+  | 'cross_file_recall_at_k'
+  | 'broken_link_precision'
+  | 'broken_link_recall'
+  | 'rag_fp_suppression_rate'
+export type M2Breakdown = Partial<Record<M2Metric, { numerator: number; denominator: number }>>
+export type M2Metrics = Partial<Record<M2Metric, number | null>>
 export interface RunInput {
   suite: 'demo-report-app'
   experiment: Experiment
@@ -486,6 +601,8 @@ export interface Run {
   common_metrics?: Metrics | null
   breakdown?: Breakdown
   common_breakdown?: Breakdown
+  m2_metrics?: M2Metrics | null
+  m2_breakdown?: M2Breakdown | null
   security_pass: boolean | null
   security_details?: JsonObject
   stage_durations_ms?: Record<string, number>
@@ -498,5 +615,6 @@ export interface Run {
     applicable?: string[]
     applicable_checkpoints?: string[]
     routing?: Routing
+    retrieval_config?: RetrievalConfigSnapshot | null
   }
 }

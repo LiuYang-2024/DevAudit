@@ -51,6 +51,14 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
   const blocked = busy || !canDecide(b)
   const allow =
     preview && canAllow(preview, b) && !b.missing_ai_profile_ids?.length && !gate.invalid
+  const hasCodeChunk = !!preview?.categories.includes('code_chunk')
+  const hasEmbeddingReceiver = !!preview?.receivers.some((r) => r.nodes?.includes('embedding'))
+  const codeChunkItems =
+    preview?.payload?.items.filter(
+      (item) => item.category === 'code_chunk' || item.type === 'code_chunk',
+    ).length ?? 0
+  const formatCategory = (cat: string) =>
+    cat === 'code_chunk' ? 'code_chunk（脱敏代码分块）' : cat
   function decide() {
     if (!digest || !decision || blocked || (!allow && decision === 'allow_once')) return
     action.run(
@@ -123,6 +131,9 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
                     <code>{r.host}</code>
                     <span className="badge">{r.model || '模型缺失'}</span>
                     <code>nodes · {r.nodes?.join('、') || '未披露'}</code>
+                    {r.nodes?.includes('embedding') && (
+                      <span className="badge review">embedding · 外部向量化</span>
+                    )}
                     <code>ai_profile_id · {r.ai_profile_id || '未披露'}</code>
                   </div>
                 ))
@@ -131,10 +142,23 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
               )}
             </div>
             <div className="row">
-              <span>类别 · {preview.categories.join('、') || '无'}</span>
+              <span>类别 · {preview.categories.map(formatCategory).join('、') || '无'}</span>
               <span className="badge">片段 {preview.fragments}</span>
+              {hasCodeChunk && (
+                <span className="badge review">
+                  含 code_chunk 脱敏代码分块
+                  {codeChunkItems > 0 ? '（本页 ' + codeChunkItems + ' 条）' : ''}
+                </span>
+              )}
               <span className="badge">已过滤 {preview.filtered}</span>
             </div>
+            {(hasCodeChunk || hasEmbeddingReceiver) && (
+              <Notice tone="review">
+                {hasEmbeddingReceiver
+                  ? '本次外发包含外部 embedding 向量化接收方，待向量化的脱敏代码分块（code_chunk）已完整纳入本次摘要；未获本次授权前外部出站为 0。'
+                  : '本次外发包含脱敏代码分块（code_chunk），请逐项核对后再决定是否仅允许本批外发。'}
+              </Notice>
+            )}
             <div>
               待发摘要 <code>{digest}</code>
             </div>
@@ -172,6 +196,10 @@ function Preview({ batch: b, locked, refresh, epoch, setSubmitting }: Context) {
                 </label>
               ))}
             </div>
+            <small>
+              选择「改用确定性检查」将保持零外部模型与零外部 embedding
+              出站，并完整保留纯本地词法/AST 检索与确定性关系图谱。
+            </small>
             <div className="between">
               <a className="btn" href={home}>
                 关闭，不授权
