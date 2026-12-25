@@ -6,7 +6,7 @@
 - 优先级：**P0（最高优先级，用户 2026-12-24 正式授权主攻）**
 - 目标：打造可复用、可外发的本地软件项目审查与验收 Web 平台与 CLI 内核（全量选项 C 能力，按方案 1 里程碑 M1a[S1~S4] / M1b → M4 逐层点亮）
 - 本地代码仓：`C:\Users\Windows\Desktop\项目\测试平台\DevAudit`（已同步至 `https://github.com/LiuYang-2024/DevAudit.git` `origin/main`；已注册至 Orca 仓库管理 `dda92eae-d346-4c66-a022-8e5594f1883b`）
-- 当前阶段：**M1b 统一正式测试与验收中（采用 Gemini Neon High 独立隔离工作区验收，节约 Codex 额度）**（M1b 前后端已零冲突合流至 `main` 并全绿通过：`ENG-01` 3/3、`002_m1b` 无损升级、`pytest` 154 passed、前端 64 passed & 零外链、`E0-static/E0/E1/E1b` 全退出 0）
+- 当前阶段：**M1b 正式验收缺陷修复中（`item:113` · Gemini Neon High 单轮定向修复 `MD-01`~`MD-04` 后复测）**（首轮正式验收 `main@819b6ca` 5/8 通过、检出 1 P0 + 2 P1 + 1 P2，详见 `docs/m1b/M1b正式测试验收报告.md`）
 - 模型额度调度备注：用户 2026-12-25 指令后续开发与验收优先切用 **Antigravity (`gemini-4-neon`, `effort=high`)** 顶替，避免消耗 Codex 5 小时额度（不记录任何账号凭证/密钥）
 - 最近更新：2026-12-25
 
@@ -28,11 +28,11 @@
 - 完成 M1b 双端并行开发与零冲突合流（`feat/m1b-backend@7a45101` + `feat/m1b-frontend@64c2b4c`）：合流后全量实测通过——`ENG-01` `lint-imports` 93 文件/239 依赖 3 kept/0 broken、存量 M1a 数据库无损升级 `002_m1b`（16 表/18 索引）、`pytest` 154 passed（136 M1a + 18 M1b）、前端 `tsc`/Vite `build`/0 外链/64 单测全通过、`devaudit eval` `E0-static`/`E0`/`E1`（7/7）与 `E1b`（9/9，Schemathesis 4.36.5 实跑 `CP-09` 零写）均退出 0，`item:110` 结项。
 
 ## 进行中
-- **M1b 统一正式测试与验收（Gemini Neon High 独立只读隔离工作区执行）**：
-  - 针对最新 `main` 固定集成版本独立验收 6 条 M1b AC（`AC-07/08/11/21/24/26`）+ D4 快速搜索 + M1a 回归 + 真实 `devaudit serve` 浏览器端到端验证，产出 `docs/m1b/M1b正式测试验收报告.md`。
+- **M1b 正式验收缺陷定向修复（`item:113` · Gemini Neon High 独立工作区 `fix-m1b-qa-r1`，零 Codex 消耗）**：
+  - 修复 `MD-01`（P0：`QuickSearch.tsx` `useEffect` 隐式返回 `scrollIntoView` Promise 致白屏）、`MD-02`（P1：`OP-33` 与 P8 共同集消融对照灰置不可并排）、`MD-03`（P1：`OP-12` 补透出 `requires_secret` 与受管端点 `base_url`）及 `MD-04`（P2：P5 `local` 项目剩余预算截断与开放 OpenAPI 边界探针、`OP-33` 透出 `stage_durations_ms`/`security_details`）。
 
 ## 待办
-- 收到 M1b 正式验收报告：若有阻塞缺陷则用 Gemini Neon High 定向修复并复测；无阻塞即呈报用户 M1b 终验，再决定进入 M2（Code RAG / GraphRAG）。
+- 缺陷修复合流推送并验证全绿后，由 Gemini Neon High 验收 Worker 执行 M1b 第二轮定向复测，全部 8/8 通过后呈报用户终验。
 
 ## 阻塞事项
 - 无。
