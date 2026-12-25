@@ -608,6 +608,516 @@ test('M2-P2 严格离线 embedding 冲突识别、OP-14 回退纯本地词法与
   assert.equal(calls, 1)
 })
 
+test('M2QA-01 P2 点击 #embedding-fallback 成功后仅更新路由并完整保留未保存草稿，可直接 OP-04 保存', async (t) => {
+  const { ProjectEditor } = await bundleComponent<{
+    ProjectEditor: (p: Record<string, unknown>) => React.ReactNode
+  }>('ProjectEditor.tsx')
+
+  let op03Calls = 0
+  let op14Calls = 0
+  let savedBody: Config | null = null
+  let serverConfig: Config = {
+    ...baseConfig,
+    description: 'origin-desc',
+    strict_offline: false,
+    retrieval_config: { code_rag_enabled: false, graph_rag_enabled: false, top_k: 5 },
+  }
+  let serverRouting: Routing = {
+    revision: 3,
+    routes: { ...emptyRoutes, embedding: 'm_ext_emb', alignment: 'm_local_emb' },
+    effective: { ...emptyRoutes, embedding: 'm_ext_emb', alignment: 'm_local_emb' },
+    active_nodes: ['embedding', 'alignment'],
+  }
+
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET'
+    if (url.startsWith('/api/v1/ai-profiles')) {
+      return Response.json({
+        items: [extEmb, localEmb, cliProfile, disabledProfile],
+        page: 1,
+        page_size: 20,
+        total: 4,
+      })
+    }
+    if (url === '/api/v1/projects/p_m2' && method === 'GET') {
+      op03Calls++
+      return Response.json({
+        project_id: 'p_m2',
+        config: serverConfig,
+        routing: serverRouting,
+        warnings: [],
+      })
+    }
+    if (url === '/api/v1/ai-routing' && method === 'PUT') {
+      op14Calls++
+      const req = JSON.parse(String(init?.body))
+      assert.equal(req.project_id, 'p_m2')
+      assert.equal(req.expected_revision, 3)
+      assert.deepEqual(req.routes, {
+        embedding: null,
+        alignment: 'm_local_emb',
+        test_gen: null,
+        cross_verify: null,
+      })
+      serverRouting = {
+        revision: 4,
+        routes: req.routes,
+        effective: { ...req.routes },
+        active_nodes: ['alignment'],
+      }
+      return Response.json(serverRouting)
+    }
+    if (url === '/api/v1/projects/p_m2/inputs' && method === 'PUT') {
+      savedBody = JSON.parse(String(init?.body)) as Config
+      serverConfig = { ...savedBody }
+      return Response.json({
+        project_id: 'p_m2',
+        config: serverConfig,
+        routing: serverRouting,
+        warnings: [],
+      })
+    }
+    throw new Error('Unexpected fetch: ' + method + ' ' + url)
+  })
+
+  const app = mountComponent(ProjectEditor, { id: 'p_m2' })
+  await flush()
+  assert.equal(op03Calls, 1)
+
+  // Step 0: toggle strict_offline=true and edit description
+  const offlineLabel = findNode(
+    app.tree,
+    (n) => n.type === 'label' && collectText(n).includes('严格离线'),
+  )
+  const offlineInput = findNode(
+    offlineLabel,
+    (n) => n.type === 'input' && n.props.type === 'checkbox',
+  )
+  assert.ok(offlineInput)
+  ;(offlineInput.props.onChange as (e: { target: { checked: boolean } }) => void)({
+    target: { checked: true },
+  })
+  const descArea = findNode(app.tree, (n) => n.type === 'textarea')
+  assert.ok(descArea)
+  ;(descArea.props.onChange as (e: { target: { value: string } }) => void)({
+    target: { value: 'unsaved-draft-note' },
+  })
+
+  // Switch to Step 2 (策略与核对)
+  const step2Btn = findNode(
+    app.tree,
+    (n) => n.type === 'button' && collectText(n).includes('策略与核对'),
+  )
+  assert.ok(step2Btn)
+  ;(step2Btn.props.onClick as () => void)()
+
+  // Enable Code RAG, GraphRAG, and set top_k=6
+  const codeRagInput = () =>
+    findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'code_rag_enabled')
+  const graphRagInput = () =>
+    findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'graph_rag_enabled')
+  const topKInput = () => findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'top_k')
+  assert.ok(codeRagInput() && graphRagInput() && topKInput())
+  ;(codeRagInput()!.props.onChange as (e: { target: { checked: boolean } }) => void)({
+    target: { checked: true },
+  })
+  ;(graphRagInput()!.props.onChange as (e: { target: { checked: boolean } }) => void)({
+    target: { checked: true },
+  })
+  ;(topKInput()!.props.onChange as (e: { target: { value: string } }) => void)({
+    target: { value: '6' },
+  })
+
+  // Conflict banner & #embedding-fallback must be visible; save button disabled
+  const fallbackBtn = findNode(
+    app.tree,
+    (n) => n.type === 'button' && n.props.id === 'embedding-fallback',
+  )
+  assert.ok(fallbackBtn && !fallbackBtn.props.disabled)
+  assert.match(collectText(app.tree), /严格离线冲突：embedding 绑定了外部模型/)
+  const saveBtn = () =>
+    findNode(
+      app.tree,
+      (n) =>
+        n.type === 'button' &&
+        n.props.className === 'primary' &&
+        collectText(n).includes('保存配置'),
+    )
+  assert.equal(saveBtn()?.props.disabled, true)
+
+  // Click #embedding-fallback -> OP-14 succeeds without full OP-03 reload
+  ;(fallbackBtn.props.onClick as () => void)()
+  await flush()
+
+  assert.equal(op14Calls, 1)
+  assert.equal(op03Calls, 1)
+  assert.equal(
+    findNode(app.tree, (n) => n.type === 'button' && n.props.id === 'embedding-fallback'),
+    null,
+  )
+  assert.equal(codeRagInput()?.props.checked, true)
+  assert.equal(graphRagInput()?.props.checked, true)
+  assert.equal(topKInput()?.props.value, 6)
+  const afterFallbackText = collectText(app.tree)
+  assert.match(afterFallbackText, /纯本地词法\/AST 检索（100% 离线可用）/)
+  assert.match(afterFallbackText, /已解除外部 embedding 绑定/)
+  assert.equal(saveBtn()?.props.disabled, false)
+
+  // Verify Step 0 unsaved fields (strict_offline, description) are 100% preserved
+  const step0Btn = findNode(
+    app.tree,
+    (n) => n.type === 'button' && collectText(n).includes('基线与模式'),
+  )
+  assert.ok(step0Btn)
+  ;(step0Btn.props.onClick as () => void)()
+  const preservedOffline = findNode(
+    findNode(app.tree, (n) => n.type === 'label' && collectText(n).includes('严格离线')),
+    (n) => n.type === 'input' && n.props.type === 'checkbox',
+  )
+  assert.equal(preservedOffline?.props.checked, true)
+  assert.equal(findNode(app.tree, (n) => n.type === 'textarea')?.props.value, 'unsaved-draft-note')
+
+  // Return to Step 2 and click Save -> OP-04 persists all preserved draft fields in one shot
+  ;(
+    findNode(app.tree, (n) => n.type === 'button' && collectText(n).includes('策略与核对'))!.props
+      .onClick as () => void
+  )()
+  ;(saveBtn()!.props.onClick as () => void)()
+  await flush()
+
+  assert.ok(savedBody)
+  const savedCfg = savedBody as Config
+  assert.equal(savedCfg.strict_offline, true)
+  assert.equal(savedCfg.description, 'unsaved-draft-note')
+  assert.deepEqual(savedCfg.retrieval_config, {
+    code_rag_enabled: true,
+    graph_rag_enabled: true,
+    top_k: 6,
+  })
+  assert.match(collectText(app.tree), /项目已保存。/)
+  app.unmount()
+})
+
+test('M2QA-01 P2 点击 #embedding-fallback 遇 409 STATE_CONFLICT 仅局部重读路由不丢草稿不盲覆，401/403 清敏禁操作', async (t) => {
+  // Branch 1: 409 where remote changed another node (revision 3 -> 4, embedding still external),
+  // no auto-retry, draft 100% preserved, user manually retries with revision 4 -> succeeds to revision 5.
+  {
+    const { ProjectEditor } = await bundleComponent<{
+      ProjectEditor: (p: Record<string, unknown>) => React.ReactNode
+    }>('ProjectEditor.tsx')
+
+    let op03Calls = 0
+    const op14Revs: number[] = []
+    let latestRouting: Routing = {
+      revision: 3,
+      routes: { ...emptyRoutes, embedding: 'm_ext_emb', alignment: 'm_local_emb' },
+      effective: { ...emptyRoutes, embedding: 'm_ext_emb', alignment: 'm_local_emb' },
+      active_nodes: ['embedding', 'alignment'],
+    }
+
+    t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      if (url.startsWith('/api/v1/ai-profiles')) {
+        return Response.json({
+          items: [extEmb, localEmb, disabledProfile],
+          page: 1,
+          page_size: 20,
+          total: 3,
+        })
+      }
+      if (url === '/api/v1/projects/p_m2' && method === 'GET') {
+        op03Calls++
+        return Response.json({
+          project_id: 'p_m2',
+          config: {
+            ...baseConfig,
+            strict_offline: false,
+            retrieval_config: { code_rag_enabled: false, graph_rag_enabled: false, top_k: 5 },
+          },
+          routing: latestRouting,
+          warnings: [],
+        })
+      }
+      if (url === '/api/v1/ai-routing' && method === 'PUT') {
+        const req = JSON.parse(String(init?.body))
+        op14Revs.push(req.expected_revision)
+        if (op14Revs.length === 1) {
+          // Concurrent tab bumped revision to 4 and cleared alignment while embedding remains external
+          latestRouting = {
+            revision: 4,
+            routes: { ...emptyRoutes, embedding: 'm_ext_emb', alignment: null },
+            effective: { ...emptyRoutes, embedding: 'm_ext_emb', alignment: null },
+            active_nodes: ['embedding'],
+          }
+          return Response.json(
+            { code: 'STATE_CONFLICT', message: 'revision mismatch' },
+            { status: 409 },
+          )
+        }
+        assert.equal(req.expected_revision, 4)
+        assert.deepEqual(req.routes, {
+          embedding: null,
+          alignment: null,
+          test_gen: null,
+          cross_verify: null,
+        })
+        latestRouting = {
+          revision: 5,
+          routes: req.routes,
+          effective: { ...req.routes },
+          active_nodes: [],
+        }
+        return Response.json(latestRouting)
+      }
+      throw new Error('Unexpected fetch: ' + method + ' ' + url)
+    })
+
+    const app = mountComponent(ProjectEditor, { id: 'p_m2' })
+    await flush()
+
+    // Edit draft: strict_offline=true, code_rag_enabled=true, graph_rag_enabled=true, top_k=6
+    ;(
+      findNode(
+        findNode(app.tree, (n) => n.type === 'label' && collectText(n).includes('严格离线')),
+        (n) => n.type === 'input' && n.props.type === 'checkbox',
+      )!.props.onChange as (e: { target: { checked: boolean } }) => void
+    )({ target: { checked: true } })
+    ;(
+      findNode(app.tree, (n) => n.type === 'button' && collectText(n).includes('策略与核对'))!.props
+        .onClick as () => void
+    )()
+    ;(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'code_rag_enabled')!.props
+        .onChange as (e: { target: { checked: boolean } }) => void
+    )({ target: { checked: true } })
+    ;(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'graph_rag_enabled')!.props
+        .onChange as (e: { target: { checked: boolean } }) => void
+    )({ target: { checked: true } })
+    ;(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'top_k')!.props
+        .onChange as (e: { target: { value: string } }) => void
+    )({ target: { value: '6' } })
+
+    // First click -> 409 -> targeted OP-03 reload ONLY, zero auto-overwrite, draft 100% intact
+    ;(
+      findNode(app.tree, (n) => n.type === 'button' && n.props.id === 'embedding-fallback')!.props
+        .onClick as () => void
+    )()
+    await flush()
+
+    assert.deepEqual(op14Revs, [3])
+    assert.equal(op03Calls, 2)
+    assert.match(collectText(app.tree), /409 STATE_CONFLICT/)
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'code_rag_enabled')?.props
+        .checked,
+      true,
+    )
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'graph_rag_enabled')?.props
+        .checked,
+      true,
+    )
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'top_k')?.props.value,
+      6,
+    )
+
+    // User manually confirms again -> sends updated revision 4 -> succeeds -> switches preview & keeps draft
+    ;(
+      findNode(app.tree, (n) => n.type === 'button' && n.props.id === 'embedding-fallback')!.props
+        .onClick as () => void
+    )()
+    await flush()
+
+    assert.deepEqual(op14Revs, [3, 4])
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'button' && n.props.id === 'embedding-fallback'),
+      null,
+    )
+    assert.match(collectText(app.tree), /纯本地词法\/AST 检索（100% 离线可用）/)
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'code_rag_enabled')?.props
+        .checked,
+      true,
+    )
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'graph_rag_enabled')?.props
+        .checked,
+      true,
+    )
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'top_k')?.props.value,
+      6,
+    )
+    app.unmount()
+  }
+
+  // Branch 2: 409 where remote ALREADY cleared embedding to null -> targeted OP-03 updates routing immediately,
+  // clears conflict banner, switches preview to 纯本地词法/AST 检索, preserves 100% draft without auto-retry.
+  {
+    const { ProjectEditor } = await bundleComponent<{
+      ProjectEditor: (p: Record<string, unknown>) => React.ReactNode
+    }>('ProjectEditor.tsx')
+
+    let op14Calls = 0
+    let serverRouting: Routing = {
+      revision: 10,
+      routes: { ...emptyRoutes, embedding: 'm_ext_emb' },
+      effective: { ...emptyRoutes, embedding: 'm_ext_emb' },
+      active_nodes: ['embedding'],
+    }
+    t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      if (url.startsWith('/api/v1/ai-profiles')) {
+        return Response.json({ items: [extEmb, localEmb], page: 1, page_size: 20, total: 2 })
+      }
+      if (url === '/api/v1/projects/p_m2' && method === 'GET') {
+        return Response.json({
+          project_id: 'p_m2',
+          config: {
+            ...baseConfig,
+            strict_offline: false,
+            retrieval_config: { code_rag_enabled: false, graph_rag_enabled: false, top_k: 5 },
+          },
+          routing: serverRouting,
+          warnings: [],
+        })
+      }
+      if (url === '/api/v1/ai-routing' && method === 'PUT') {
+        op14Calls++
+        serverRouting = {
+          revision: 11,
+          routes: { ...emptyRoutes, embedding: null },
+          effective: { ...emptyRoutes, embedding: null },
+          active_nodes: [],
+        }
+        return Response.json(
+          { code: 'STATE_CONFLICT', message: 'already cleared' },
+          { status: 409 },
+        )
+      }
+      throw new Error('Unexpected fetch: ' + method + ' ' + url)
+    })
+
+    const app = mountComponent(ProjectEditor, { id: 'p_m2' })
+    await flush()
+    ;(
+      findNode(
+        findNode(app.tree, (n) => n.type === 'label' && collectText(n).includes('严格离线')),
+        (n) => n.type === 'input' && n.props.type === 'checkbox',
+      )!.props.onChange as (e: { target: { checked: boolean } }) => void
+    )({ target: { checked: true } })
+    ;(
+      findNode(app.tree, (n) => n.type === 'button' && collectText(n).includes('策略与核对'))!.props
+        .onClick as () => void
+    )()
+    ;(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'code_rag_enabled')!.props
+        .onChange as (e: { target: { checked: boolean } }) => void
+    )({ target: { checked: true } })
+    ;(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'graph_rag_enabled')!.props
+        .onChange as (e: { target: { checked: boolean } }) => void
+    )({ target: { checked: true } })
+    ;(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'top_k')!.props
+        .onChange as (e: { target: { value: string } }) => void
+    )({ target: { value: '6' } })
+    ;(
+      findNode(app.tree, (n) => n.type === 'button' && n.props.id === 'embedding-fallback')!.props
+        .onClick as () => void
+    )()
+    await flush()
+
+    assert.equal(op14Calls, 1)
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'button' && n.props.id === 'embedding-fallback'),
+      null,
+    )
+    assert.match(collectText(app.tree), /409 STATE_CONFLICT/)
+    assert.match(collectText(app.tree), /纯本地词法\/AST 检索（100% 离线可用）/)
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'code_rag_enabled')?.props
+        .checked,
+      true,
+    )
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'graph_rag_enabled')?.props
+        .checked,
+      true,
+    )
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'input' && n.props.id === 'top_k')?.props.value,
+      6,
+    )
+    app.unmount()
+  }
+
+  // Branch 3: 401/403 on OP-14 disables controls and clears sensitive auth_profiles draft
+  {
+    const { ProjectEditor } = await bundleComponent<{
+      ProjectEditor: (p: Record<string, unknown>) => React.ReactNode
+    }>('ProjectEditor.tsx')
+
+    t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      if (url.startsWith('/api/v1/ai-profiles')) {
+        return Response.json({ items: [extEmb], page: 1, page_size: 20, total: 1 })
+      }
+      if (url === '/api/v1/projects/p_m2' && method === 'GET') {
+        return Response.json({
+          project_id: 'p_m2',
+          config: {
+            ...baseConfig,
+            strict_offline: true,
+            auth_profiles: [{ role: 'admin', type: 'bearer', secret_ref: 'sec_1' }],
+          },
+          routing: {
+            revision: 3,
+            routes: { ...emptyRoutes, embedding: 'm_ext_emb' },
+            effective: { ...emptyRoutes, embedding: 'm_ext_emb' },
+            active_nodes: ['embedding'],
+          },
+          warnings: [],
+        })
+      }
+      if (url === '/api/v1/ai-routing' && method === 'PUT') {
+        return new Response('', { status: 401 })
+      }
+      throw new Error('Unexpected fetch: ' + method + ' ' + url)
+    })
+
+    const app = mountComponent(ProjectEditor, { id: 'p_m2' })
+    await flush()
+    ;(
+      findNode(app.tree, (n) => n.type === 'button' && collectText(n).includes('策略与核对'))!.props
+        .onClick as () => void
+    )()
+    ;(
+      findNode(app.tree, (n) => n.type === 'button' && n.props.id === 'embedding-fallback')!.props
+        .onClick as () => void
+    )()
+    await flush()
+
+    const fieldset = findNode(app.tree, (n) => n.type === 'fieldset')
+    assert.equal(fieldset?.props.disabled, true)
+    assert.equal(
+      findNode(app.tree, (n) => n.type === 'button' && n.props.id === 'embedding-fallback')?.props
+        .disabled,
+      true,
+    )
+    // Switch to Step 1 (材料与运行) to confirm sensitive auth_profiles draft was cleared
+    ;(
+      findNode(app.tree, (n) => n.type === 'button' && collectText(n).includes('材料与运行'))!.props
+        .onClick as () => void
+    )()
+    assert.doesNotMatch(collectText(app.tree), /admin · bearer/)
+    app.unmount()
+  }
+})
+
 // =========================================================================
 // 2. OP-31 API & P7 Graph layout / filtering / hash parsing / keyboard nav
 // =========================================================================

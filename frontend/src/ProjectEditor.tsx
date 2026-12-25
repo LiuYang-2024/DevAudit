@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { api, ApiError, collect, Intent } from './api.ts'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { api, ApiError, authSignal, collect, explain, Intent } from './api.ts'
 import type {
   Config,
   Profile,
@@ -371,27 +371,58 @@ function Policy({
   )
 }
 
+function subscribeAuth(handler: () => void) {
+  authSignal.addEventListener('abort', handler)
+  return () => {
+    authSignal.removeEventListener('abort', handler)
+  }
+}
+
 export function ProjectEditor({ id }: { id?: string }) {
-  const detail = useLoad(async (signal) => (id ? api.project(id, signal) : null))
+  const detail = useLoad(async (signal) => (id ? api.project(id, signal) : null), id ?? '')
   const profiles = useLoad((signal) => collect(api.profiles, signal))
+  const stopped = useSyncExternalStore(subscribeAuth, () => authSignal.aborted)
   const [c, setConfig] = useState<Config>(() => draft())
   const [rows, setRows] = useState<SampleRow[]>([])
   const [step, setStep] = useState(0)
   const [manage, setManage] = useState(false)
   const [reconcile, setReconcile] = useState(false)
   const [saved, setSaved] = useState(false)
+  const [routingOverride, setRoutingOverride] = useState<Routing>()
   const [routingNotice, setRoutingNotice] = useState('')
   const [contract, setContract] = useState<ContractProbe>()
   const [runtime, setRuntime] = useState<RuntimeProbe>()
   const intent = useRef(new Intent())
+  const currentId = useRef(id)
+  currentId.current = id
   const action = useAction()
   const original = detail.data?.config
+  const routing = routingOverride ?? detail.data?.routing
+  useEffect(() => {
+    setRoutingOverride(undefined)
+    setRoutingNotice('')
+    if (!id) {
+      setConfig(draft())
+      setRows([])
+    }
+  }, [id])
   useEffect(() => {
     if (original) {
       setConfig(draft(original))
       setRows(samples(original))
+      setRoutingOverride(undefined)
     }
   }, [original])
+  useEffect(() => {
+    if (stopped) {
+      setManage(false)
+      setRoutingOverride(undefined)
+      setRoutingNotice('')
+      setConfig((current) =>
+        current.auth_profiles?.length ? { ...current, auth_profiles: [] } : current,
+      )
+    }
+  }, [stopped])
   const models = profiles.data ?? []
   const missingModel =
     c.ai_profile_id &&
@@ -399,7 +430,7 @@ export function ProjectEditor({ id }: { id?: string }) {
     !models.some((m) => m.id === c.ai_profile_id && m.provider_mode === c.ai_provider_mode)
 
   const selected = models.find((m) => m.id === c.ai_profile_id)
-  const embConflict = embeddingConflict(c, detail.data?.routing, models)
+  const embConflict = embeddingConflict(c, routing, models)
   const blocked = conflicts(c, selected)
   const issues = validate(c, rows, models)
   const body = serialize(c, rows)
@@ -413,7 +444,7 @@ export function ProjectEditor({ id }: { id?: string }) {
       rows.some((r) => r.name && r.value) || c.scoped_samples?.some((r) => r.param_name && r.value)
     ),
   )
-  const busy = !!action.busy || profiles.loading || detail.loading
+  const busy = !!action.busy || profiles.loading || detail.loading || stopped
   const canProbe =
     !!id && unchanged && !blocked.length && !embConflict && !profiles.error && !busy && !missingModel
   function change(patch: Partial<Config>) {
@@ -433,28 +464,44 @@ export function ProjectEditor({ id }: { id?: string }) {
     action.setError('')
   }
   function fallbackEmbedding() {
-    if (!id || !detail.data?.routing || busy) return
-    const currentRouting = detail.data.routing
+    if (!id || !routing || busy) return
+    const projectId = id
+    const currentRouting = routing
     setRoutingNotice('')
-    action.run(
-      'fallback',
-      async (live) => {
-        await api.saveRouting({
-          project_id: id,
+    action.run('fallback', async (live) => {
+      try {
+        const nextRouting = await api.saveRouting({
+          project_id: projectId,
           expected_revision: currentRouting.revision,
           routes: fallbackEmbeddingRoutes(currentRouting),
         })
-        if (!live()) return
+        if (!live() || authSignal.aborted || currentId.current !== projectId) return
+        setRoutingOverride(nextRouting)
         setRoutingNotice('已解除外部 embedding 绑定，检索模式已回退为纯本地词法/AST 检索。')
-        detail.refresh()
-      },
-      (e) => {
-        if (e instanceof ApiError && e.status === 409) {
-          action.setError('节点路由版本已变化（409 STATE_CONFLICT），已重读最新路由，请核对后再确认。')
-          detail.refresh()
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.status !== 409) throw e
+        if (!live() || authSignal.aborted || currentId.current !== projectId) return
+        try {
+          const latest = await api.project(projectId)
+          if (!live() || authSignal.aborted || currentId.current !== projectId) return
+          if (latest.routing) setRoutingOverride(latest.routing)
+          action.setError(
+            '节点路由版本已变化（409 STATE_CONFLICT），已重读最新路由，请核对后再确认。',
+          )
+        } catch (refreshErr) {
+          if (!live() || authSignal.aborted || currentId.current !== projectId) return
+          if (
+            refreshErr instanceof ApiError &&
+            (refreshErr.status === 401 || refreshErr.status === 403)
+          ) {
+            throw refreshErr
+          }
+          action.setError(
+            '节点路由版本已变化（409 STATE_CONFLICT），但重读最新路由失败：' + explain(refreshErr),
+          )
         }
-      },
-    )
+      }
+    })
   }
   function locate(issue: Issue) {
     setStep(issue.step)
@@ -641,7 +688,7 @@ export function ProjectEditor({ id }: { id?: string }) {
                 profiles={models}
                 open={() => setManage(true)}
                 projectId={id}
-                routing={detail.data?.routing}
+                routing={routing}
                 embConflict={embConflict}
                 onFallbackEmbedding={fallbackEmbedding}
                 routingNotice={routingNotice}
