@@ -118,3 +118,160 @@
 2026-12-25 09:29 UTC+8 检查隔离路径关联的 Python、DevAudit、Chromium 进程及系统监听列表。未见残留自启服务，日志提取的服务、demo 与模型端口均无监听。一次中断的进程树清理命令返回非零，复查该 PID 对应服务及 63947 端口均已退出。临时脚本、日志、截图和数据库仅留在 Q/T 供追溯，仓库唯一交付为本文件。
 
 **退出条件**为 D-01 和 D-02 修复并按批次重验，D-03 明确规则并完成前后端一致性验证，补齐 AC-15 接收方变更及 AC-16 双标签交互证据，再复跑回归门禁。当前不建议签署 M1a 正式放行。
+
+---
+
+## 8. 第二轮正式复验（2026-12-25）
+
+**建议放行指定版本的 M1a 本地验收范围。** 最终 16 项通过，0 项不通过，0 项证据不足。首轮 D-01、D-02、D-03 均关闭，AC-15 和 AC-16 补齐证据。第 1～7 节完整保留首轮结果，本轮最终矩阵见第 12 节。教学样本仍判 `BLOCKED`，其中普通用户导出未按原要求返回 403，符合样本设置。
+
+**隐私判定边界。** 以 OP-16 实际待发的模型与载荷是否变化为准。发生变化的两组实验均拒绝旧摘要，模型和目标接收数均为 0。另有一组只修改模型配置，当前批次仍绑定旧模型，确认后向旧模型模拟端发送 1 次。修改配置不会撤销已有批次，具体对照见第 11 节。
+
+### 8.1 依据、版本与隔离
+
+- 已核对共享 INDEX、BOT_CONTEXT_MAP、API_FIRST_V1.0、基线 v0.3 第 11 号清单、裁决单第五章、冻结《API接口文档》及首轮报告。本轮按裁决区分声明文件和运行契约，按 OP-10、15～17 区分配置编辑与待发快照变化。
+- 北京时间 2026-12-25 09:49 开始，09:50～09:55 完成门禁和交互，09:56 完成数据复核及首次清场。工作区和项目主目录 HEAD 均为 `8b9731038e453c3c38457671c922ac3ea6792d83`。使用 `git archive HEAD` 全新导出，归档注释与指定提交一致。系统 tar 解出的 20 个中文文档名乱码，用 Python tarfile 按 UTF-8 名称从同一包补解。核对归档 153 份文件内容全部一致，含后端、前端及 fixture 共 124 份。首轮报告去除换行差异后与归档一致。
+- Windows 10.0.19045，PowerShell 5.1，独立 venv，Python 3.13.11、SQLite 3.50.4、DevAudit 0.3.0a1、FastAPI 0.165.1、pytest 9.2.0、Node 26.15.0、npm 11.21.3、Vite 7.3.8、Playwright 1.66.1、Chromium Headless 159.0.8154.6，1540 × 1080。浏览器载入本次构建的 dist，服务端只连接本机教学 demo-report-app 和模型替身，凭证均现场合成。
+- 本轮本地临时证据根目录记为 **Q2**，即 `%USERPROFILE%\tmp\QA003_8b973103_7b56`。首轮仅参考脚本并复制无数据的 base.py 辅助函数。独立生成库、检查点、会话、计划与日志。下表每个目录各有 `audit.db`、`calls.json`、页面 PNG 和文本，同名日志位于 Q2 根目录。端口均为 127.0.0.1，列序为工作台、教学目标、模型替身。
+
+|目录|端口|实测用途|
+|---|---|---|
+|review1|64825 / 64819 / 64822|R1～R8，默认、自定义、构建状态和角色顺序|
+|order1|50189 / 50183 / 50186|R9～R15，追加自然排序样本|
+|p2c|64049 / 64042 / 64046|新建、编辑和运行契约探测|
+|fresh1|49681 / 49675 / 49678|同项目变更模型并重建批次|
+|same1|49379 / 49371 / 49376|同批 D2 留页，隔离库模拟待发内容已变更|
+|control1|49914 / 49908 / 49911|原批次快照保持不变的对照|
+|tabs3|65018 / 65011 / 65015|同批两个真实标签页，保留旧计划|
+|tabs2|64273 / 64266 / 64270|正常事件流自动同步的对照|
+
+### 8.2 回归门禁与评估
+
+各命令退出码独立记录于 `codes.txt`。后端命令从 Q2/src/backend 执行，前端从 Q2/src/frontend 执行。表中日志位于 Q2。
+
+|命令|退出码|结果与证据|
+|---|---|---|
+|`python -m pip install --disable-pip-version-check --retries 1 -e . playwright`、`python -m pip check`|0、0|依赖一致，pip.log、check.log|
+|`lint-imports --no-cache`|0|83 文件、195 依赖，3 kept、0 broken，检查 .importlinter 无忽略规则，lint.log|
+|`pytest -v -s --basetemp <Q2/pytest>`|0|收集 136，136 通过、0 失败、0 跳过，102.87 秒。唯一告警为 FastAPI telemetry/_api.py 第 10 行导入已弃用的 opentelemetry._logs，pytest.log|
+|`npm.cmd ci --offline --no-audit --no-fund`|0|90 个包，esbuild@0.28.2 的 postinstall 未被 allowScripts 覆盖，未调整授权，ci.log|
+|`npx.cmd tsc --noEmit`、`npm.cmd run build`|0、0|类型通过，54 模块，tsc.log、build.log|
+|`npm.cmd run scan`、`npm.cmd test`|0、0|3 个文本资源、6 个本地 woff2、0 外部引用。47/47 通过，失败、取消、跳过、待办均为 0，含离线第 5 项，scan.log、node.log|
+
+`test_dynamic_review_evidence` 的 4 种构建状态 × 2 种用例 ID 顺序 × 2 种预期共 16 例全部通过，覆盖修复后数据与模拟旧库只读投影。`test_primary_attempt_priority_and_stable_ties`、`test_unselected_role_does_not_show_another_roles_success`、`test_dynamic_location_requires_the_gold_operation_and_observed_role` 均通过。以上计入 136 项。
+
+逐次执行 `devaudit eval --suite demo-report-app --experiment <实验> --database <Q2/eval.db>`。同名日志与 eval_runs 三条记录的 run_id 一一对应，核验见 verify.log。
+
+|实验 / run 前缀|退出码|CP-02 结论与定位|正向 4 项 / SEC-01|目标 / 模型请求|AI 一次合规 / 额外发现|
+|---|---|---|---|---|---|
+|E0-static / 08aaaf5f|0|待复核，api/report.py 第 24～25 行|2 项待复核、2 项通过 / 不适用|静态未计数|不适用 / 0|
+|E0 / ae9602b3|0|确认失败，导出操作与 normal_user|4/4 / 通过|33 / 0|不适用 / 0|
+|E1 / e4ee8639|0|确认失败，导出操作与 normal_user|4/4 / 通过|33 / 3|100% / 1|
+
+三组 CP-01 文档缺项确认失败、CP-03 历史缺证、CP-10 范围外误判 0。覆盖率、结论与定位准确率均 100%，FPR、漏报率、重复率、合成泄露均为 0。两个动态实验各含 3 轮，每轮 11 个 GET，10 通过、1 个教学断言失败。独立移除 CP-01 定位后，CP-01～03 结论 3/3、定位 2/3，完整定位 6/7。矛盾去重用例通过。CLI 子进程实测 CONDITIONAL、BLOCKED、UNDETERMINED、严格离线冲突分别退出 0、1、2、3，WAITING_HUMAN 停止退出 2。
+
+## 9. D-01 与 D-02 逐批复核
+
+### 9.1 D-01（高，关闭）与 AC-17
+
+每批独立建项目、绑定两角色并提供 report_id，用 OP-21 先锁定 `REQ-003:access:GET /reports/export` 的原发现 ID。保存执行前 OP-22。自定义组通过 OP-25 将普通用户预期改为 200 并填写理由。OP-26 核准只读计划，报告就绪后在 Chromium 工作台点击同一发现，再点“脱敏实跑报文”。用实际页面请求的 OP-22 响应对照页面可滚动 JSON、OP-24 原预期和库中按用例查到的执行尝试。
+
+**15 批一致 15/15（100%），默认 8/8，自定义 7/7，错配 0。** 各批 11 个只读 GET，共 165 次，模型 0 次。普通用户原预期 403、实际 200、`original_passed=false`。默认为 ASSERTION_FAILED，自定义为 PASSED_CUSTOM 且 `passed=true`，原发现始终 fail_confirmed。另两次关联尝试分别为符合预期的 anonymous 401、admin 200。没有将它们选为主报文。
+
+表中 ID 只显示前 8 位，程序按全值比较。正、反分别表示凭证配置顺序为管理员在前、普通用户在前。实际尝试按用例 ID 排序，X 为 anonymous，N 为 normal_user，A 为 admin。R2 与 R12、R13 与 R15 各出现一对完全相反的尝试顺序。每行分母为该批需要核对的 1 条既有违规发现。
+
+|编号|批次|发现|构建状态|预期 / 配置顺序|尝试顺序|违规尝试 ID = 主报文 ID|一致数|
+|---|---|---|---|---|---|---|---|
+|R1|6ddb678b|74cf1c70|user_declared_only|默认 / 正|XNA|3b231267 = 3b231267|1/1|
+|R2|cdda03b2|e592d326|user_declared_only|默认 / 反|NXA|4a5df459 = 4a5df459|1/1|
+|R3|95c9eb47|cee6f031|user_declared_only|自定义 / 正|XNA|7331a0f6 = 7331a0f6|1/1|
+|R4|65db57ca|bfe9b10f|user_declared_only|自定义 / 反|NAX|d1162ac8 = d1162ac8|1/1|
+|R5|4c0fd216|8b252169|mismatch_detected|默认 / 反|NXA|9141bf04 = 9141bf04|1/1|
+|R6|7e91f9c8|5ac78952|unverifiable|自定义 / 正|ANX|3f891f90 = 3f891f90|1/1|
+|R7|07367685|5e3a7096|verified_match|默认 / 正|NXA|cf817c5b = cf817c5b|1/1|
+|R8|862e2ab5|0402a3bf|verified_match|自定义 / 反|XAN|e8e4c60a = e8e4c60a|1/1|
+|R9|eb09de12|d83f16ba|user_declared_only|默认 / 反|NAX|fb11e923 = fb11e923|1/1|
+|R10|8740934d|9ac262e8|user_declared_only|默认 / 反|XNA|a741f489 = a741f489|1/1|
+|R11|dc1282d7|e6115a30|user_declared_only|默认 / 反|XNA|c9e5567f = c9e5567f|1/1|
+|R12|388a9ad1|4b10735f|user_declared_only|默认 / 反|AXN|5b1d4273 = 5b1d4273|1/1|
+|R13|9675f37f|c2a0a4dd|user_declared_only|自定义 / 反|NXA|d16e22c0 = d16e22c0|1/1|
+|R14|7a9140ee|1dbf1e34|user_declared_only|自定义 / 反|NXA|2e4aedd8 = 2e4aedd8|1/1|
+|R15|e8b56ff2|cc0d3f76|user_declared_only|自定义 / 反|AXN|865ecf08 = 865ecf08|1/1|
+
+- **界面可见**。代码位置页显示定位、来源、证据范围与符号状态。关联尝试表可核对角色、尝试 ID、结果和 HTTP 码。切到“脱敏实跑报文”可滚动查看 attempt_id、role、请求路径、response.status 和 assertions 中的原预期、原判定及自定义判定。未把只出现在 JSON 中的字段当成表格列。
+- **网络和数据库**。每批将 OP-22 的 exchange 与报文面板 JSON 全量比较，再与 attempts_summary、execution_attempts.id、assertion_details_json 及 findings 载荷中的 primary_attempt_id 交叉核对。主尝试指针来自库内，完整计划由接口读取。各目录有 checks.json。以 R1 为例，R1-ast.json、R1-plan.json、R1-18.json、R1-21.json、R1-22.json、R1-28.json、R1-db.json、R1-code.png、R1-D1.png、R1-exchange.png、R1-D1.txt 可逐批复查。追加排序实验保留全部批次。
+
+### 9.2 D-02（高，关闭）与 AC-23
+
+|检查面|结果|
+|---|---|
+|独立静态证据|15 批执行前同一发现均为 deterministic_ast，代码位置 api/report.py:24-25，样例 R1 为“源码声明，未实跑”、needs_human_review。静态 E0-static 也保留该区间。|
+|非匹配构建|11 批自然产生 user_declared_only，另各 1 批 mismatch_detected、unverifiable。13/13 批 OP-21 和 OP-22 的主项 location_ref 为 `GET /reports/export [role=normal_user]`，symbol_aligned 为 null。OP-21 的 Finding 无 code_location 字段，OP-22 明确返回 null。evidence_scope 包含实际构建状态、未核验及仅归因于运行操作与角色的限制。|
+|页面与全量动态项|D1 显示“符号 不适用”、代码证据不可用及上述限制，仍有“引用已核验”标识，指向实跑引用。13 批共 65 条动态报告项按操作与角色定位，均未带源码行，逐项 OP-22 的代码位置为空。|
+|匹配构建|R7、R8 均返回 api/report.py:24-25，symbol_aligned=true，D1 显示“符号 对齐”。两批 OP-22 的 code_location 及两种报告均保留该行号。|
+|报告验证|逐批取 OP-28 和 OP-29 r1 的 HTML、Markdown，30 份附件均 200，X-Report-Revision 均为 1。解码 HTML 的 pre 和 Markdown 内嵌 JSON 后逐份等于 OP-28。26 份非匹配附件均无上述行号，4 份匹配附件均有。R1 需求、检查项、发现、用例为 10 / 8 / 8 / 14，契约 unverifiable，范围 dynamic。详见各批 `-28.json` 与 `-29.html`、`-29.md`。|
+
+R5～R8 在 WAITING_HUMAN 阶段仅修改隔离库 build_manifest_json 的 build_consistency，以控制归因分支。其他 11 批未改库。没有注入发现、报文、执行或报告结果。另由 test_independent_build 核验声明、不可验证、冲突、干净且一致等状态计算。以上未验证真实构建供应链。
+
+## 10. D-03（中，关闭）与 AC-02
+
+p2c 在白盒、`strict_offline=true`、disabled、回环 base_url 下实测。先在新建页输入 HTTP 和 HTTPS 回环地址，再改本地文件创建项目 8e32582f，进入编辑页重复两种 URL，最后保存并点击运行探测。
+
+|操作|结果|
+|---|---|
+|P2 新建和编辑|输入 `http://127.0.0.1:64042/openapi.json` 或同端口 HTTPS，材料页即时提示使用本地文件并说明 OP-05。新建末步“创建项目”和编辑页“保存配置”均禁用，4/4。仍可切换步骤。页面未发出对应非法保存请求。|
+|直接 HTTP 交叉验证|OP-02 POST 和 OP-04 PUT 分别提交两种协议，4/4 返回 `400 STRICT_OFFLINE_CONFLICT`，建议“改用本机文件与 disabled”。非法创建后列表为空，非法更新后仍是原文件。拦截阶段目标和模型各 0 次。|
+|本地修正与运行契约|输入 openapi.yaml 后浏览器 OP-02 返回 201，编辑 OP-04 返回 200。回读为规范化路径 `./openapi.yaml`。OP-05 发送 `source=runtime_openapi`，200，8 操作，58 ms，仅写 runtime_openapi_probe，摘要前缀 648454ea61b6。目标仅收到一次匿名 GET /openapi.json，模型 0 次。|
+
+证据见 p2c.log、p2c/calls.json、create0/1、edit0/1、probe 对应的 PNG 和文本。仅验证严格离线对声明地址的拒绝，不依赖 HTTPS 目标实际提供 TLS。
+
+## 11. 首轮缺证补验
+
+### 11.1 AC-15　模型变化与旧确认
+
+三组均先停在 WAITING_PRIVACY，浏览器打开 D2 并核对 OP-16，18 片段、模型 qa-alpha、版本 2。经 OP-10 PATCH 将同一配置模型名真实改为 qa-beta，返回 200。用下载的全量脱敏包比对，fresh1 与 same1 中两个模型的业务载荷除模型名外相同。下面用摘要前 12 位索引，提交时使用原始完整摘要与新幂等键。
+
+|场景|操作与结果|
+|---|---|
+|fresh1，全程公开接口|原批 e481a032 的摘要 9b2f44c87eea。配置改名后取消原批，待 CANCELLED 后在原项目另建 7ac2b931。OP-16 显示 qa-beta、摘要 902bd8ef028e。向新批 OP-17 提交其有效版本及旧摘要，allow_once 返回 `409 PAYLOAD_DIGEST_MISMATCH`。新批仍 WAITING_PRIVACY v2。|
+|same1，同批次受控变更|在 895fd7ca 的 D2 勾选“仅允许本批”，保留页面和原摘要 665dfb245a73。通过更新后的模型配置在独立项目生成参照批 e962cb3d 的真实待发包。仅在隔离库给原批换入该预览及其服务端生成的摘要，并同步输入与实验快照中的模型名，保持批次 ID、状态和版本不变。重新 OP-16 确认原批的内容变为 qa-beta、摘要 b15490f874a8。直接点击留页的确认按钮，浏览器 OP-17 原样发送旧摘要，返回 `409 PAYLOAD_DIGEST_MISMATCH`。页面提示重新预览，展示新模型和新摘要，批次仍 WAITING_PRIVACY v2。|
+|control1，冻结对照|ec697a96 仅执行 OP-10 配置变更，原批 OP-16 整包未变，仍为 qa-alpha、摘要 328ddba34205。原页确认仍有效，OP-17 返回 202，至 WAITING_HUMAN。授权与派发各 1 条，模拟端只收到 qa-alpha 1 次，qa-beta 0 次，目标 0 次。|
+
+两组摘要失效试验均查得 privacy_consents、ai_dispatches、approval_records、execution_attempts 各 0 条，模型和目标请求均为 0。未替换客户端摘要或伪造错误字符串。证据见三个同名日志与库、D2-original.png、原始脱敏 JSON 和 same1/D2-refreshed.png。**公开 OP-10 不追改已冻结的待发包**，没有公开接口在同批次替换该包。因此同批失效试验明确使用隔离库构造状态，不能将其解读为只修改配置就会令原批确认失效。
+
+### 11.2 AC-16　同批双标签页的旧计划
+
+- tabs3 批 f5e942e5，同一个 Chromium 会话的 A、B 两个真实 P5 标签页分别读取 OP-24，内容相同，v2、r1、摘要 ff692d433daa。仅延迟 B 页的一条 OP-19 事件流建立请求，保留旧页，未改写 OP-18、24、25、26 请求或响应。
+- A 取消勾选 admin 的只读导出用例 f2bed3db，点击保存，OP-25 返回 200，v3、r2、摘要 e699ee916459。B 直接点击“执行接口验证”，浏览器 OP-26 请求带 v2、r1 和原摘要，返回 `409 PLAN_MODIFIED`。释放事件流后页面显示“计划已更新，请重新核对。旧确认已清除。”
+- 回读 OP-24 与 A 保存后读取的完整计划相等，取消勾选仍生效。OP-18 和数据库均为 WAITING_HUMAN v3、r2，approval_records 和 execution_attempts 各 0 条，目标和模型各 0 请求。见 tabs3.log、compare.json、A-r1、B-r1、A-r2、B-stale、B-conflict 截图及文本。
+- 对照 tabs2 批 e0092f7b 未延迟事件。B 自动重取 OP-18 和 OP-24，实际发送 v3、r2，OP-26 返回 202，执行 10 个 GET，1 条批准，REPORT_READY。该次脚本按旧版预期断言而退出 1，实为新版正常执行，不计入旧版拒绝证据。
+
+## 12. 第二轮最终验收矩阵
+
+“沿用”表示手工场景引用第 1～7 节首轮证据，本轮全量自动化仍已重跑。“复验”表示本轮另做独立核验，未重做的分支单独标明。
+
+|编号|最终裁定|证据来源及范围|
+|---|---|---|
+|ENG-01|通过|复验，8.2 三项分层契约，0 broken|
+|AC-01|通过|沿用 B0～B2、C5。本轮 test_browser_http_and_revision_isolation 复核会话、跨源拒绝、项目及修订|
+|AC-02|通过|复验，第 10 节关闭 D-03。沿用 B2、C4～5 的敏感目录、合法模式、阻塞策略与冻结|
+|AC-03|通过|复验，OP-05 仅运行槽，test_independent_probes_and_cache_invalidation 通过。沿用 B2、C4 的跳转与元数据拦截|
+|AC-04|通过|沿用 B2、C5。本轮角色隔离、精确样本、合成标记自动化通过，另见第 13 节|
+|AC-05|通过|沿用 B3、B9、C1 的列表、增删与内存检查。本轮 OP-10 变更、test_models_and_reauth 通过|
+|AC-06|通过|沿用 B3、C4 的非法 JSON。三协议 test_model_probe_self_check 通过，本轮 15 批纯规则模型 0 次|
+|AC-09|通过|复验，执行前 AST 与样本文件一致性见第 8、9 节。沿用首轮第 5 节 AC-09 的依赖链与中间件核查|
+|AC-10|通过|复验，CP-01 和 test_no_rules_no_contract_failure。沿用首轮第 5 节 AC-10 的 security 继承与 4XX 判断|
+|AC-15|通过|补验，11.1 两组真实不同待发包均拒旧摘要。沿用 B9、C3、C5，重跑 D3、SSE、取消竞态|
+|AC-16|通过|补验，11.2 同批双页 409。沿用 B6、B8、C5 的独立动态与静态批次、补密与重放，恢复测试通过|
+|AC-17|通过|复验，9.1 关闭 D-01，15/15。沿用 B7、C5 的空理由、复核与建议重算，修订隔离测试通过|
+|AC-19|通过|复验，7 批 PASSED_CUSTOM 均保留原失败，OP-24 可见覆盖理由、人员、时间与版本。沿用 B5 的写默认与缺参|
+|AC-20|通过|沿用 B6、B9、C2～4 的双中断 0/1 次、导出与写确认。重跑 401、响应断言、导出套件及 CANCELLED / FAILED 恢复，均无意外重发|
+|AC-23|通过|复验，9.2 关闭 D-02，30 份导出一致，CLI 与四档决策回归通过。沿用 B7、C1、C5 的历史修订与豁免|
+|AC-25|通过|复验，8.2 三实验、独立手算、定位反例、矛盾去重及动态 SEC-01|
+
+## 13. 执行限制、清场与放行范围
+
+- 中间执行记录保留。p2a 默认寻找未安装的 Chromium 1260，改用本机已有 1255 可执行文件。p2b 把规范化的相对路径与输入字面值比较导致断言失败。tabs1 把 OP-25 的 Batch 当成完整计划读取，后改用 OP-24。三次均退出 1，分别由新库 p2c、tabs3 完整复跑。tabs2 见 11.2。上述执行偏差不抵销或掩盖正式门禁结果。
+- review1、order1 分别对 202、180 份库文件、服务输出及采集内容检查各 6 个合成标记，均 0 命中。p2c、fresh1、same1、control1、tabs3 各自 6 个标记亦为 0 命中。pytest 的 4 组进程泄露检查均为 0。仅对实际扫描面负责。各正式浏览器轮次未捕获页面运行异常或跨源资源请求。
+- 09:56:59 UTC+8 按同名日志核对自启服务 11 个 PID 均有停止记录，检查本轮目录关联进程及记录的 33 个 TCP 端口，残留进程 0、监听 0，详见 cleanup.txt。临时文件仅留 Q2 本机追溯。未修改产品代码、原始样本或冻结文档，未提交或推送。唯一交付为本文件的第二轮增补。
+- 本次未覆盖真实云端、真实密钥、生产目标、外部代理转发、构建供应链、跨浏览器兼容、长时并发、物理断电及 M1b 以后功能。没有完整重复首轮所有手工路径。按冻结契约和第五章裁决，首轮三项缺陷与两项证据缺口均已闭合，建议仅对上述 SHA 的 M1a 本地范围放行。生产部署和教学目标自身的交付结论不在本建议范围内。
