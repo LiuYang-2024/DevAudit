@@ -363,18 +363,33 @@ export interface RetrievedChunk {
   summary: string | null
   purged?: boolean
 }
-export interface LinterEvidence {
-  contract_name: string
-  contract_type: string
+export interface LinterIgnoredImport {
+  contract_id?: string
+  contract_name?: string
   source_module?: string
   target_module?: string
+  file?: string
+  file_path?: string
+  line?: number
+}
+export interface LinterEvidence {
+  contract_id?: string
+  contract_name?: string
+  contract_type?: string
+  contracts_count?: number
+  source_module?: string
+  target_module?: string
+  chain?: string[]
   import_chain?: string[]
+  file?: string
   file_path?: string
   line?: number
   location_ref?: string
   statement?: string
+  reason?: string
+  message?: string
   ignored_imports_count?: number
-  ignored_imports?: string[]
+  ignored_imports?: (string | LinterIgnoredImport)[]
 }
 export interface E2EFailedRequest {
   method: string

@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { build } from 'esbuild'
 import { api, ApiError, Intent } from '../src/api.ts'
 import * as apiMod from '../src/api.ts'
@@ -1468,7 +1469,234 @@ test('M3-P8 七档 E0-static..E4、共同集可比、m3_metrics/cost_comparison 
 })
 
 // =========================================================================
-// 6. Anti-MD-01 global useEffect scan across all frontend/src/*.ts(x)
+// 7. M3 Round 1 QA Regressions: M3QA-01 (CSP blob:), M3QA-02 (OP-22 LinterEvidence), M3QA-OBS-01 (defect_types)
+// =========================================================================
+test('M3QA-01 index.html CSP img-src 包含 blob: 且严禁放开任何外部域名', () => {
+  const html = readFileSync(join(import.meta.dirname, '..', 'index.html'), 'utf8')
+  const match = html.match(
+    /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"\s*\/>/i,
+  )
+  assert.ok(match, 'index.html must declare Content-Security-Policy meta tag')
+  const directives = Object.fromEntries(
+    match[1]
+      .split(';')
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => {
+        const [name, ...values] = part.split(/\s+/)
+        return [name.toLowerCase(), values]
+      }),
+  )
+  assert.ok(directives['img-src'], 'CSP must declare img-src')
+  assert.deepEqual(directives['img-src'], ["'self'", 'data:', 'blob:'])
+  assert.deepEqual(directives['default-src'], ["'self'"])
+  assert.deepEqual(directives['connect-src'], ["'self'"])
+  assert.deepEqual(directives['object-src'], ["'none'"])
+  assert.deepEqual(directives['base-uri'], ["'none'"])
+  assert.deepEqual(directives['form-action'], ["'self'"])
+  for (const [dir, tokens] of Object.entries(directives)) {
+    for (const tok of tokens) {
+      assert.doesNotMatch(
+        tok,
+        /^(https?:|wss?:|\*)/i,
+        `CSP directive ${dir} must not allow external source ${tok}`,
+      )
+    }
+  }
+})
+
+test('M3QA-02 后端真实 OP-22 linter_evidence（3跳 chain/file、ignored_imports 对象数组、security 告警与 0 违规汇总）零崩溃完整渲染', async () => {
+  const { M3EvidenceBlocks } = await bundleComponent<{
+    M3EvidenceBlocks: (p: Record<string, unknown>) => React.ReactNode
+  }>('M3Evidence.tsx', { './api.ts': apiMod })
+
+  const baseFinding: Evidence = {
+    finding_id: 'f_linter_qa',
+    checkpoint_id: 'CP-05',
+    req_id: 'REQ-005',
+    title: '分层架构违规',
+    category: 'rule_violation',
+    severity: 'High',
+    is_blocking: true,
+    verdict: 'fail_confirmed',
+    evidence_source: 'deterministic_linter',
+    evidence_scope: '目标项目静态 AST 分层契约检查（零目标代码执行）',
+    location_ref: 'api/admin_stats.py:3-3',
+    path_valid: true,
+    symbol_aligned: null,
+    evidence_support: 'supported_by_fact',
+    evidence_verified: true,
+    next_action: '按分层契约调整模块导入路径',
+    requirement: null,
+    diff: null,
+    code_location: null,
+    exchange: null,
+    attempts_summary: [],
+    reviews: [],
+  }
+
+  // Case 1: Backend real violation payload with 3-hop `chain`, `file`, `line`, `statement`
+  const violationFinding: Evidence = {
+    ...baseFinding,
+    location_ref: null,
+    linter_evidence: {
+      contract_id: 'no_direct_repo',
+      contract_name: 'API 不得直接或间接依赖 Repo',
+      contract_type: 'forbidden',
+      source_module: 'src.api.admin_stats',
+      target_module: 'src.repo.db',
+      chain: ['src.api.admin_stats', 'src.helpers.bridge', 'src.repo.db'],
+      file: 'api/admin_stats.py',
+      line: 12,
+      statement: 'from ..helpers import bridge',
+      ignored_imports_count: 2,
+    },
+  }
+  const violationHtml = renderToStaticMarkup(
+    React.createElement(M3EvidenceBlocks, { batchId: 'b_m3_qa', finding: violationFinding }),
+  )
+  assert.match(violationHtml, /API 不得直接或间接依赖 Repo/)
+  assert.match(violationHtml, /api\/admin_stats\.py:12/)
+  assert.match(violationHtml, /src\.api\.admin_stats ──▶ src\.helpers\.bridge ──▶ src\.repo\.db/)
+  assert.match(violationHtml, /from \.\.helpers import bridge/)
+  assert.match(violationHtml, /忽略规则数：2/)
+
+  // Case 2: Backend real `linter:ignore_imports` payload with object array (anti React Error #31) + string compat
+  const ignoreFinding: Evidence = {
+    ...baseFinding,
+    checkpoint_id: 'linter:ignore_imports',
+    title: '分层检查存在 ignore_imports 豁免',
+    severity: 'Low',
+    is_blocking: false,
+    verdict: 'needs_human_review',
+    location_ref: './.importlinter',
+    linter_evidence: {
+      contract_id: 'ignore_imports',
+      contract_name: 'ignore_imports audit',
+      contract_type: 'audit',
+      ignored_imports_count: 2,
+      ignored_imports: [
+        {
+          contract_id: 'no_direct_repo',
+          contract_name: 'API 不得直接依赖 Repo',
+          source_module: 'src.api.legacy',
+          target_module: 'src.repo.store',
+          file: 'api/legacy.py',
+          line: 7,
+        },
+        'src.api.compat -> src.repo.legacy',
+      ],
+    },
+  }
+  const ignoreHtml = renderToStaticMarkup(
+    React.createElement(M3EvidenceBlocks, { batchId: 'b_m3_qa', finding: ignoreFinding }),
+  )
+  assert.doesNotMatch(ignoreHtml, /\[object Object\]/)
+  assert.match(ignoreHtml, /src\.api\.legacy → src\.repo\.store \(api\/legacy\.py:7\)/)
+  assert.match(ignoreHtml, /API 不得直接依赖 Repo/)
+  assert.match(ignoreHtml, /src\.api\.compat -&gt; src\.repo\.legacy/)
+  assert.match(ignoreHtml, /忽略规则数：2/)
+
+  // Case 3: Backend real `linter:security:*` warning payload (no contract_name / contract_type)
+  const securityFinding: Evidence = {
+    ...baseFinding,
+    checkpoint_id: 'linter:security:custom_plugin',
+    title: '分层配置安全告警（已拒绝插件执行）',
+    category: 'unverified',
+    is_blocking: false,
+    verdict: 'needs_human_review',
+    location_ref: './.importlinter',
+    linter_evidence: {
+      contract_id: 'custom_plugin',
+      reason: 'CONTRACT_TYPE_PLUGIN_BLOCKED',
+      message: '契约 custom_plugin 使用非内置契约类型 my_plugin，已拒绝执行自定义插件',
+    },
+  }
+  const securityHtml = renderToStaticMarkup(
+    React.createElement(M3EvidenceBlocks, { batchId: 'b_m3_qa', finding: securityFinding }),
+  )
+  assert.match(securityHtml, /custom_plugin/)
+  assert.match(securityHtml, /CONTRACT_TYPE_PLUGIN_BLOCKED/)
+  assert.match(securityHtml, /已拒绝执行自定义插件/)
+
+  // Case 4: Backend real `linter:summary` 0-violation summary payload
+  const summaryFinding: Evidence = {
+    ...baseFinding,
+    checkpoint_id: 'linter:summary',
+    title: '目标项目分层契约检查通过',
+    severity: 'Info',
+    is_blocking: false,
+    verdict: 'pass',
+    location_ref: './.importlinter',
+    linter_evidence: {
+      contract_id: 'summary',
+      contract_name: 'all_contracts',
+      contract_type: 'summary',
+      contracts_count: 3,
+      ignored_imports_count: 0,
+    },
+  }
+  const summaryHtml = renderToStaticMarkup(
+    React.createElement(M3EvidenceBlocks, { batchId: 'b_m3_qa', finding: summaryFinding }),
+  )
+  assert.match(summaryHtml, /all_contracts/)
+  assert.match(summaryHtml, /已检查契约数：3/)
+  assert.match(summaryHtml, /未发现违规导入/)
+
+  // Also verify mountComponent renders all 4 payloads cleanly with zero hook errors
+  for (const f of [violationFinding, ignoreFinding, securityFinding, summaryFinding]) {
+    const app = mountComponent(M3EvidenceBlocks, { batchId: 'b_m3_qa', finding: f })
+    assert.ok(collectText(app.tree).length > 0)
+    app.unmount()
+  }
+})
+
+test('M3QA-OBS-01 E2E defect_types 完整映射后端 route_error、blank_screen 等全部中文标签', async () => {
+  const { E2EEvidenceSection, defectLabels } = await bundleComponent<{
+    E2EEvidenceSection: (p: Record<string, unknown>) => React.ReactNode
+    defectLabels: Record<string, string>
+  }>('M3Evidence.tsx', { './api.ts': apiMod })
+
+  assert.equal(defectLabels.login_failed, '登录失败')
+  assert.equal(defectLabels.blank_screen, '页面白屏')
+  assert.equal(defectLabels.page_error, '页面运行时异常')
+  assert.equal(defectLabels.route_error, '路由异常')
+  assert.equal(defectLabels.api_request_failed, '接口请求失败')
+
+  const html = renderToStaticMarkup(
+    React.createElement(E2EEvidenceSection, {
+      batchId: 'b_m3_qa',
+      evidence: {
+        probe_id: 'e2e_route_ui_broken',
+        kind: 'route_render',
+        route_path: '/ui/broken',
+        role: 'normal_user',
+        defect_types: [
+          'login_failed',
+          'blank_screen',
+          'page_error',
+          'route_error',
+          'api_request_failed',
+        ],
+        console_errors: [],
+        page_errors: [],
+        failed_requests: [],
+        screenshots: [],
+        purged: false,
+      },
+    }),
+  )
+  assert.match(html, /登录失败/)
+  assert.match(html, /页面白屏/)
+  assert.match(html, /页面运行时异常/)
+  assert.match(html, /路由异常/)
+  assert.match(html, /接口请求失败/)
+  assert.doesNotMatch(html, />route_error</)
+  assert.doesNotMatch(html, />blank_screen</)
+})
+
+// =========================================================================
+// 8. Anti-MD-01 global useEffect scan across all frontend/src/*.ts(x)
 // =========================================================================
 test('M3-MD01 全局扫描 frontend/src 全部源文件严禁隐式返回 DOM 方法或 Promise 的 useEffect', () => {
   const dir = join(import.meta.dirname, '..', 'src')
