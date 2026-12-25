@@ -6,7 +6,7 @@
 - 优先级：**P0（最高优先级，用户 2026-12-24 正式授权主攻）**
 - 目标：打造可复用、可外发的本地软件项目审查与验收 Web 平台与 CLI 内核（全量选项 C 能力，按方案 1 里程碑 M1a[S1~S4] / M1b → M4 逐层点亮）
 - 本地代码仓：`C:\Users\Windows\Desktop\项目\测试平台\DevAudit`（已初始化 `main` 并推送至 `https://github.com/LiuYang-2024/DevAudit.git` `main@b2f6e2a`；已注册至 Orca 仓库管理 `dda92eae-d346-4c66-a022-8e5594f1883b`）
-- 当前阶段：**M1a 正式验收缺陷修复中（`item:102` · 暂缓放行，定向修复 D-01/D-02/D-03 后安排回归复测）**（首轮正式验收 `main@7abe737` 11/16 通过、3 项缺陷、2 项待补证，详见 `docs/m1a/M1a正式测试验收报告.md`）
+- 当前阶段：**M1a 正式验收第二轮定向复测与补证中（`item:102`）**（D-01/D-02/D-03 三项缺陷均已修复、自检达标并合流推送 `origin/main`，已转回 `测试验收` Bot 开展复测、补齐 AC-15/16 实证与回归门禁）
 - 当前有效设计基线：`docs/m1a/`（已冻结 `v0.3-M1a-frozen` 后端 4 文档 + 前端 2 文档 + 架构师预审与裁决单）+ `docs/baseline_v0.3/`（`00`–`11` 只读基线）+ `docs/design/prototype_stitch/`（已锁定 Stitch 极简亮白原型）
 - 模型额度调度备注：用户本地具备 Gemini 与 Codex 共 3 个账号；如单账号额度不足，在安全检查点保留进度并切换至有余量账号接续（不记录任何账号凭证/密钥）
 - 最近更新：2026-12-24
@@ -21,14 +21,14 @@
 - 完成 M1a-S2 后端动态闭环（`feat/m1a-s2-backend@f389e75`：`ENG-01` 零违规、`pytest` 98 passed、`E0-static/E0/E1` 全部退出 0 且零误报/零泄露/正向 4/4/SEC-01 全过）与 M1a-S3 前端完整工作台（`feat/m1a-fe-workbench@4aa9722`：P4+D1/D2/P5/P6 全部完成、零 CDN、47 单测全通过），零冲突合流至 `main` 并结项 `item:97`。
 - 完成 M1a-S4 单入口联调、CLI `scan/purge` 与安全演练收口（`feat/m1a-s4-integration@19ba1ee`：`ENG-01` 3 kept/0 broken、`pytest` 117 passed、前端零 CDN + 47 单测、`E0-static/E0/E1` 退出 0 且准确率 1.0/泄露 0、`devaudit serve` 真实托管 `frontend/dist` 与真实进程崩溃/未知写核对/`purge` 演练全过），零冲突合流至 `main` 并结项 `item:100`。
 
+- 完成首轮正式验收三项缺陷定向修复并零冲突合流至 `main`：后端 `feat/m1a-qa-fix-be@33e6caf`（修复 D-01 与 D-02，`ENG-01` 3 kept/0 broken、`pytest` 136 passed、`E0-static/E0/E1` 退出 0 且 1.0 达标/0 泄露）、前端 `feat/m1a-qa-fix-fe@59d0eff`（修复 D-03 严格离线 URL 型 `openapi_ref` 一致性，`tsc`/Vite `build`/0 外链/47 单测全过）。
+
 ## 进行中
-- **M1a 正式验收缺陷定向修复（`item:102`，基于 `docs/m1a/M1a正式测试验收报告.md`）**：
-  - 架构师已就 `D-03` 出具 B 级统一裁决（严格离线时 `openapi_ref` 仅允许本地文件，禁止含回环在内的 HTTP(S) URL；非静态回环运行契约仍经 `OP-05` 独立探测）。
-  - `AI应用开发`（`feat/m1a-qa-fix-be`）：修复 `D-01`（`OP-22` 证据角色错配，绑定并按确定性优先级选支撑发现的违规尝试）与 `D-02`（非 `verified_match` 构建下动态实跑发现严禁归因源码行号）。
-  - `前端开发`（`feat/m1a-qa-fix-fe`）：修复 `D-03`（收紧 `domain.ts` 严格离线 URL 型 `openapi_ref` 校验与后端一致，兼容 `code_location=null`）。
+- **M1a 正式验收第二轮定向复测与补证（`item:102`）**：
+  - `测试验收` Bot 正在新合流版本上复测 D-01/D-02/D-03 修复、补齐 `AC-15` 接收方真实变更与 `AC-16` 双标签页交互实证，并复跑全量回归门禁，更新 `docs/m1a/M1a正式测试验收报告.md`。
 
 ## 待办
-- 双端修复合流推送后，交回 **测试验收 Bot** 开展定向复测（验证 D-01/D-02/D-03 修复，补齐 AC-15 接收方真实变更与 AC-16 双标签页并发交互实证，回归门禁全部通过后呈报用户终验）。
+- 收到 `测试验收` Bot 第二轮复测报告，全部 16 项通过后呈报用户开展 M1a 最终交付确认。
 
 ## 阻塞事项
 - 无。
