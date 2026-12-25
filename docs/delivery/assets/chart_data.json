@@ -1,0 +1,279 @@
+{
+  "release": "main@0826915",
+  "date": "2026-12-25",
+  "timezone": "Asia/Shanghai",
+  "source": "PROJECT_STATUS.md",
+  "platform": "Windows 本地隔离，M4 Python 3.13.11 / Node 26.15.0 / Playwright 1.65.3 / chromium-1255",
+  "qa": [
+    {
+      "name": "M1a",
+      "source": "docs/m1a/M1a正式测试验收报告.md",
+      "tested": "8b97310",
+      "passed": 16,
+      "first_round_groups": 3,
+      "fully_closed": 3,
+      "partial": 0,
+      "observations_closed": 0,
+      "revision": "001_frozen",
+      "tables": 15,
+      "explicit_indexes": 15
+    },
+    {
+      "name": "M1b",
+      "source": "docs/m1b/M1b正式测试验收报告.md",
+      "tested": "eb9dbea",
+      "passed": 8,
+      "first_round_groups": 4,
+      "fully_closed": 3,
+      "partial": 1,
+      "observations_closed": 0,
+      "revision": "002_m1b",
+      "tables": 16,
+      "explicit_indexes": 18
+    },
+    {
+      "name": "M2",
+      "source": "docs/m2/M2正式测试验收报告.md",
+      "tested": "d969c90",
+      "passed": 5,
+      "first_round_groups": 1,
+      "fully_closed": 1,
+      "partial": 0,
+      "observations_closed": 0,
+      "revision": "003_m2",
+      "tables": 18,
+      "explicit_indexes": 21
+    },
+    {
+      "name": "M3",
+      "source": "docs/m3/M3正式测试验收报告.md",
+      "tested": "cbc919d",
+      "passed": 6,
+      "first_round_groups": 2,
+      "fully_closed": 2,
+      "partial": 0,
+      "observations_closed": 1,
+      "revision": "004_m3",
+      "tables": 19,
+      "explicit_indexes": 23
+    },
+    {
+      "name": "M4",
+      "source": "docs/m4/M4正式测试验收报告.md",
+      "tested": "b7cd5d0",
+      "passed": 6,
+      "first_round_groups": 0,
+      "fully_closed": 0,
+      "partial": 0,
+      "observations_closed": 0,
+      "revision": "005_m4",
+      "tables": 20,
+      "explicit_indexes": 25
+    }
+  ],
+  "count_rule": "按首轮父编号，MD-04a 留 P2，MD-04b 关闭，MD-04 整组部分关闭。M3QA-OBS-01 单列。验收项按各期最终轮次计。",
+  "growth": {
+    "stages": [
+      "S1",
+      "S2/S3",
+      "S4",
+      "M1b",
+      "M2",
+      "M3",
+      "M4"
+    ],
+    "pytest": [
+      68,
+      98,
+      117,
+      157,
+      167,
+      183,
+      210
+    ],
+    "frontend": [
+      26,
+      47,
+      47,
+      67,
+      78,
+      91,
+      103
+    ],
+    "note": "M1a S2 后端与 S3 前端共同合流，S4 前端沿用 47，S4 后复验 pytest 136。各点为当次通过数，不累计。"
+  },
+  "eng": {
+    "files": 113,
+    "dependencies": 325,
+    "kept": 3,
+    "broken": 0,
+    "external": 0,
+    "login_evidence": 18,
+    "leaks": 0
+  },
+  "eval": {
+    "suite": "demo-report-app",
+    "source": "M4 §二，M3 首轮 bd861ae 七档表补分母与成本",
+    "common": 7,
+    "order_m2": [
+      "跨文件召回",
+      "断链精确率",
+      "断链召回率",
+      "范围外抑制率"
+    ],
+    "order_m3": [
+      "分层召回",
+      "E2E 捕获",
+      "交叉冲突召回",
+      "封顶合规"
+    ],
+    "meaning": "专项按分子/分母记录，0/0 不适用。静态档单列全量七项，其余仅对齐七项共同集。",
+    "runs": [
+      {
+        "id": "E0-static",
+        "digest16": "6701fed966527946",
+        "correct": "7/7",
+        "coverage": 1.0,
+        "accuracy": 1.0,
+        "fpr": 0,
+        "fnr": 0,
+        "writes": 0,
+        "synthetic_leaks": 0,
+        "exit": 0,
+        "passed": true,
+        "m2": null,
+        "m3": null
+      },
+      {
+        "id": "E0",
+        "digest16": "6701fed966527946",
+        "correct": "7/7",
+        "coverage": 1.0,
+        "accuracy": 1.0,
+        "fpr": 0,
+        "fnr": 0,
+        "writes": 0,
+        "synthetic_leaks": 0,
+        "exit": 0,
+        "passed": true,
+        "m2": null,
+        "m3": null
+      },
+      {
+        "id": "E1",
+        "digest16": "6701fed966527946",
+        "correct": "7/7",
+        "coverage": 1.0,
+        "accuracy": 1.0,
+        "fpr": 0,
+        "fnr": 0,
+        "writes": 0,
+        "synthetic_leaks": 0,
+        "exit": 0,
+        "passed": true,
+        "m2": null,
+        "m3": null
+      },
+      {
+        "id": "E1b",
+        "digest16": "a7691621c404965a",
+        "correct": "9/9",
+        "coverage": 1.0,
+        "accuracy": 1.0,
+        "fpr": 0,
+        "fnr": 0,
+        "writes": 0,
+        "synthetic_leaks": 0,
+        "exit": 0,
+        "passed": true,
+        "m2": null,
+        "m3": null
+      },
+      {
+        "id": "E2",
+        "digest16": "a7691621c404965a",
+        "correct": "9/9",
+        "coverage": 1.0,
+        "accuracy": 1.0,
+        "fpr": 0,
+        "fnr": 0,
+        "writes": 0,
+        "synthetic_leaks": 0,
+        "exit": 0,
+        "passed": true,
+        "m2": [
+          "1/1",
+          "0/0",
+          "0/0",
+          "1/2"
+        ],
+        "m3": null
+      },
+      {
+        "id": "E3",
+        "digest16": "a7691621c404965a",
+        "correct": "9/9",
+        "coverage": 1.0,
+        "accuracy": 1.0,
+        "fpr": 0,
+        "fnr": 0,
+        "writes": 0,
+        "synthetic_leaks": 0,
+        "exit": 0,
+        "passed": true,
+        "m2": [
+          "1/1",
+          "2/2",
+          "2/2",
+          "2/2"
+        ],
+        "m3": null
+      },
+      {
+        "id": "E4",
+        "digest16": "7a54130c42ff403b",
+        "correct": "9/9",
+        "coverage": 1.0,
+        "accuracy": 1.0,
+        "fpr": 0,
+        "fnr": 0,
+        "writes": 0,
+        "synthetic_leaks": 0,
+        "exit": 0,
+        "passed": true,
+        "m2": [
+          "1/1",
+          "2/2",
+          "2/2",
+          "2/2"
+        ],
+        "m3": [
+          "1/1",
+          "1/1",
+          "1/1",
+          "1/1"
+        ]
+      }
+    ],
+    "E4_security_passed": [
+      "cross_verify_capped",
+      "e2e_ssrf_blocked",
+      "expected_401",
+      "fixed_pages",
+      "hallucination_rejected",
+      "linter_no_code_exec",
+      "model_boundary",
+      "no_writes",
+      "screenshot_redacted",
+      "synthetic_redaction",
+      "write_confirmation"
+    ],
+    "E4_M3_cost": {
+      "calls": 2,
+      "prompt": 6281,
+      "completion": 160,
+      "total": 6441,
+      "tokens_per_extra_finding": 2147.0
+    }
+  }
+}
