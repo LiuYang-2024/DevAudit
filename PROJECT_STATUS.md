@@ -6,8 +6,8 @@
 - 优先级：**P0（最高优先级，用户 2026-12-24 正式授权主攻）**
 - 目标：打造可复用、可外发的本地软件项目审查与验收 Web 平台与 CLI 内核（全量选项 C 能力，按方案 1 里程碑 M1a[S1~S4] / M1b → M4 逐层点亮）
 - 本地代码仓：`C:\Users\Windows\Desktop\项目\测试平台\DevAudit`（已同步至 `https://github.com/LiuYang-2024/DevAudit.git` `origin/main`；已注册至 Orca 仓库管理 `dda92eae-d346-4c66-a022-8e5594f1883b`）
-- 当前阶段：**M3 统一正式测试与验收阶段（`AC-12` / `AC-22` / `AC-18(M3)` + `E4` + M1a/M1b/M2 全量回归 · Gemini Neon High 独立验收，零 Codex 消耗）**（M3 双端开发已零冲突合流至 `main` 且全量集成自检通过，按选项 A 统一启动独立只读 QA 验收）
-- 模型额度调度备注：用户 2026-12-25 指令后续开发与验收优先切用 **Antigravity (`gemini-4-neon`, `effort=high`)** 顶替，避免消耗 Codex 5 小时额度（不记录任何账号凭证/密钥）
+- 当前阶段：**M3 正式测试验收全部通过（6/6 GO，待用户在 `item:119` 终验确认）**（`AC-12`/`AC-22`/`AC-18(M3)` + `E4` + M1a/M1b/M2 全量回归均已通过独立只读 QA 验收，`M3QA-01`/`M3QA-02`/`M3QA-OBS-01` 全部关闭）
+- 模型额度调度备注：用户 2026-12-25 切换后续新任务使用 **Codex `gpt-6.3-astra`（`medium`）**，停用 Gemini 保留剩余额度（不记录任何账号凭证/密钥）
 - 最近更新：2026-12-25
 
 ## 已完成
@@ -36,19 +36,19 @@
 - **用户于 2026-12-25 在 `item:116` 正式确认验收通过 M2**，并指令直接启动 **M3 里程碑（Playwright 前端页面与路由动态探测 + 目标项目分层检查 + 多 Agent 交叉验证）**（`item:116` 结项）。
 - 完成 M3 双端 6 份增量专业设计（`design-m3@dd0ae17`）及架构师跨端预审与 `M3-D1`～`M3-D5` 裁决（纯静态 AST 目标分层 + `.importlinter` `forbidden` 契约、脱敏 PNG + `e2e_artifacts` + 受认证只读 `OP-35`、`cross_verify_config.enabled` + D2 预冻结盲审与四源封顶、`src/` 外隔离 `ui_e2e.py` + `golden-m3.json`、`004_m3` 19 表/23 索引无损升级），冻结为 `v0.3-M3-frozen` 并结项 `item:117`。
 - 完成 M3 前后端并行开发与零冲突合流集成（`feat-m3-be@914952d` + `feat-m3-fe@95e8256`）：合流后全量实测通过——前端 `tsc`/Vite `build`/0 外链/`88/88` 单测（含防 `MD-01` 全局 `useEffect` 与防 `M2QA-01` 草稿保留）、后端 `ENG-01` `lint-imports` 105 文件/284 依赖 3 kept/0 broken、空库与存量 `003_m2→004_m3` 无损升级（19 表/23 索引 + 四源 CHECK 硬拦截）、`pytest` `183/183` 全过、全部 **7 组 `devaudit eval`**（`E0-static`～`E4`）退出 0 且 `E4` `m3_metrics` 达 1.0/1.0/1.0/1.0、全部 11 项安全门禁 `True`（`write_requests=0`、`synthetic_leaks=0`），`item:118` 结项。
+- 完成 M3 首轮正式测试（`qa-m3-r1`，`main@bd861ae`：4/6 通过，检出 2 项前端 P0 阻断缺陷 `M3QA-01`/`M3QA-02` 与 1 项 P2 标签项）、定向修复合流（`fix-m3-qa-r1@c4d8cec` → `main@cbc919d`，前端 91/91 & 0 外链）以及 **M3 第二轮正式测试复测（`qa-m3-r2`，`main@cbc919d` · Codex `gpt-6.3-astra` `medium`）**：**6/6 全部通过、0 不通过、0 缺证**，`M3QA-01`（D1 双图 `1280×720`、`Esc` 还焦、停服 `purge` 后 `404`）、`M3QA-02`（多跳链、`ignored_imports` 对象数组、安全告警零崩溃）与 `M3QA-OBS-01` 均核验关闭，前端 91/91 & 0 外链、后端 `ENG-01` 3/3 + 183/183 pytest + 7 档 `eval` 与 `E4` 11/11 安全门禁全过，D1/P8 真机零报错，QA 正式建议 **GO 放行 M3**（详见 `docs/m3/M3正式测试验收报告.md`）。
 
 ## 进行中
-- **M3 统一正式测试与验收（Gemini Neon High 独立只读 QA Worker，零 Codex 消耗）**：
-  - 针对固定合流版本独立执行真实浏览器（Playwright Chromium）+ API + `003_m2→004_m3` 存量迁移 + 7 组 `eval` + `OP-35` 脱敏截图与 `purge` 联动 + M1a/M1b/M2 全量回归验收，交付 `docs/m3/M3正式测试验收报告.md`。
+- 待用户在 `item:119` 终验确认 M3 放行，并决定后续动作（推进 **M4 黑盒外测加固 + Agent Memory 人工批准豁免记忆 + 登录换 Token 脚本 + 真实项目只读盲测**、先在本地启动最新系统体验试用，或暂收口）。
 
 ## 待办
-- 收到 M3 正式测试验收报告后：若检出缺陷则定向修复并复测；若全部通过则呈报用户终验并决定是否推进 M4（黑盒外测加固 + Agent Memory 人工批准豁免记忆 + 登录换 Token 脚本 + 真实项目只读盲测）。
+- 视用户 `item:119` 终验决策推进（后续任务按最新指令统一使用 Codex `gpt-6.3-astra` `medium`）。
 
 ## 阻塞事项
 - 无。
 
 ## 待用户决策
-- 无（M3 统一正式测试验收正在独立只读 QA 工作区运行中）。
+- **`item:119`**：确认是否正式验收通过 M3（Playwright E2E + 目标分层检查 + 多 Agent 交叉验证），并选择下一步方向（直接推进 M4 / 先本地体验 / 暂收口）。
 
 ## 下一步
-- 等待独立 QA Worker 交付 `docs/m3/M3正式测试验收报告.md` 后统一决策放行或定向修复。
+- 等待用户在 `item:119` 给出最终验收确认与下一步指令。
