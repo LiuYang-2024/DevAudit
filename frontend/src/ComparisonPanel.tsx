@@ -90,7 +90,9 @@ export function ComparisonPanel({ project, current }: { project: string; current
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const controller = useRef<AbortController>(undefined)
-  useEffect(() => () => controller.current?.abort(), [])
+  useEffect(() => {
+    return () => controller.current?.abort()
+  }, [])
   const rows = (options.data ?? []).filter((s) => !s.status || s.status === 'REPORT_READY')
   const valid = base !== target && [base, target].every((id) => rows.some((r) => r.batch_id === id))
   function clear() {

@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import '@fontsource/afacad-flux/latin-600.css'
 import '@fontsource/instrument-sans/latin-400.css'
@@ -9,7 +9,7 @@ import 'material-symbols/outlined.css'
 import './styles.css'
 import './batch.css'
 import { QuickSearch } from './QuickSearch.tsx'
-import { Evaluation } from './Evaluation.tsx'
+import { Evaluation, BlindGuide } from './Evaluation.tsx'
 import { authSignal, workspaceChanged } from './api.ts'
 import { Icon, batchLink, settings } from './ui.tsx'
 import { Overview } from './Overview.tsx'
@@ -31,6 +31,7 @@ function subscribe(handler: () => void) {
   return () => authSignal.removeEventListener('abort', handler)
 }
 function App() {
+  const dirty = useRef(false)
   const [route, setRoute] = useState(location.hash)
   const [jump, setJump] = useState(0)
   const stopped = useSyncExternalStore(subscribe, () => authSignal.aborted)
@@ -62,12 +63,18 @@ function App() {
               : '项目总览'
   useEffect(() => {
     const change = () => {
+      if (location.hash === route) return
+      if (dirty.current && !window.confirm('项目设置有未保存的草稿。放弃草稿并离开？')) {
+        history.replaceState(null, '', location.pathname + route)
+        return
+      }
+      dirty.current = false
       setRoute(location.hash)
       if (!location.hash.startsWith('#/models/')) window.scrollTo(0, 0)
     }
     window.addEventListener('hashchange', change)
     return () => window.removeEventListener('hashchange', change)
-  }, [])
+  }, [route])
   useEffect(() => {
     document.title = 'DevAudit · ' + title
   }, [title])
@@ -97,6 +104,7 @@ function App() {
   if (stopped)
     return (
       <main className="max-w-xl mx-auto mt-20 panel stack">
+        {evaluation && <BlindGuide />}
         <h1>{authSignal.reason.status === 401 ? '本机会话已失效' : '来源未授权'}</h1>
         <p>
           请求已停止。请从本机启动入口重新打开
@@ -158,6 +166,10 @@ function App() {
           <QuickSearch
             key={route}
             navigate={(href) => {
+              if (dirty.current) {
+                if (href !== route) location.hash = href
+                return
+              }
               location.hash = href
               setRoute(href)
               setJump((n) => n + 1)
@@ -174,7 +186,7 @@ function App() {
           ) : models ? (
             <Models projectId={modelProject} />
           ) : create || edit ? (
-            <ProjectEditor id={edit} />
+            <ProjectEditor id={edit} dirty={dirty} />
           ) : p && b && tab ? (
             <BatchPage
               p={p}

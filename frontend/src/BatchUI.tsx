@@ -36,13 +36,12 @@ export function useGate(batch: BatchDetail, retained?: Intent) {
   const [controller] = useState(() => new AbortController())
   const [intent] = useState(() => retained ?? new Intent())
   const [invalid, setInvalid] = useState(false)
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    return () => {
       controller.abort()
       pending.current?.(false)
-    },
-    [controller],
-  )
+    }
+  }, [controller])
   function finish(ok: boolean) {
     setBinding(undefined)
     pending.current?.(ok)
@@ -215,6 +214,7 @@ export function History({ items }: { items: Review[] }) {
             <span className="badge">
               {r.report_revision === null ? '线下核对' : '报告 r' + r.report_revision}
             </span>
+            {r.promote_to_memory && <span className="badge">已记为项目规则</span>}
             {r.attempt_id && <code>尝试 {r.attempt_id}</code>}
           </div>
           <p className="my-1">{r.reason}</p>

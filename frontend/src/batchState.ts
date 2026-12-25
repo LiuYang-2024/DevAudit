@@ -82,12 +82,21 @@ export function unknownWrites(e: Evidence) {
       ),
   )
 }
+export function canPromote(b: Batch, e: Evidence, d?: Review['decision']) {
+  return (
+    b.status === 'REPORT_READY' &&
+    b.report_revision > 0 &&
+    e.memory_eligible === true &&
+    (d === 'approve_exception' || d === 'mark_false_positive')
+  )
+}
 export function reviewBody(
   b: Batch,
   e: Evidence,
   decision: Review['decision'],
   text: string,
   attempt_id: string,
+  promote = false,
 ): ReviewInput | null {
   const reason = text.trim()
   if (!reason) return null
@@ -97,7 +106,13 @@ export function reviewBody(
     if (b.status === 'FAILED' || b.status === 'CANCELLED')
       return { decision, attempt_id, reason, expected_version: b.version }
     if (ready) return { decision, attempt_id, reason, expected_report_revision: b.report_revision }
-  } else if (ready) return { decision, reason, expected_report_revision: b.report_revision }
+  } else if (ready)
+    return {
+      decision,
+      reason,
+      expected_report_revision: b.report_revision,
+      ...(canPromote(b, e, decision) ? { promote_to_memory: promote } : {}),
+    }
   return null
 }
 export function stepFocus(key: string, index: number, count: number, editing: boolean) {
@@ -118,7 +133,7 @@ export function saveFile(blob: Blob, name: string) {
   a.href = URL.createObjectURL(blob)
   a.download = name
   a.click()
-  setTimeout(() => URL.revokeObjectURL(a.href), 30000)
+  URL.revokeObjectURL(a.href)
 }
 export async function readReport(b: Batch, signal: AbortSignal) {
   const r = await api.report(b.batch_id, signal)

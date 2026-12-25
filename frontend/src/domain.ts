@@ -63,8 +63,7 @@ export function normalizeRetrieval(rc?: RetrievalConfig): Required<RetrievalConf
   return {
     code_rag_enabled: !!rc?.code_rag_enabled,
     graph_rag_enabled: !!rc?.graph_rag_enabled,
-    top_k:
-      typeof top === 'number' && Number.isSafeInteger(top) && top >= 1 && top <= 20 ? top : 5,
+    top_k: typeof top === 'number' && Number.isSafeInteger(top) && top >= 1 && top <= 20 ? top : 5,
   }
 }
 export function supportsCodeRag(c: Pick<Config, 'mode' | 'source_dir'>) {
@@ -174,6 +173,7 @@ export function samples(c: Config) {
 export function serialize(c: Config, rows = samples(c)): Config {
   // Keep every non-empty path byte-for-byte, including ./ and Unicode aliases.
   const result = { ...c }
+  if (c.mode !== 'blackbox') delete result.blackbox_policy
   for (const key of [
     'description',
     'openapi_ref',
@@ -334,8 +334,15 @@ export function validate(c: Config, rows: SampleRow[], profiles: Profile[]): Iss
   const manual = c.manual_api_doc_path
   if (manual != null && !validRelativePath(manual))
     add('manual_api_doc_path', '请使用授权根内的相对路径，移除文档请点击清空。')
-  if (c.mode !== 'blackbox' && c.linter_config_path != null && !validRelativePath(c.linter_config_path))
-    add('linter_config_path', '请使用授权根内的相对路径（如 ./.importlinter），移除配置请点击清空。')
+  if (
+    c.mode !== 'blackbox' &&
+    c.linter_config_path != null &&
+    !validRelativePath(c.linter_config_path)
+  )
+    add(
+      'linter_config_path',
+      '请使用授权根内的相对路径（如 ./.importlinter），移除配置请点击清空。',
+    )
   if (c.mode === 'whitebox' && !c.source_dir?.trim()) add('source_dir', '白盒需要源码目录')
   if (
     (c.mode === 'blackbox' || (c.mode === 'static_only' && !c.source_dir?.trim())) &&
@@ -351,7 +358,10 @@ export function validate(c: Config, rows: SampleRow[], profiles: Profile[]): Iss
       if (!c.frontend_url.trim())
         add('frontend_url', '请输入合法回环 HTTP(S) 前端地址，留空复用 base_url 请点击清空。')
       else if (!loopback(c.frontend_url) && !errors.some((e) => e.field === 'frontend_url'))
-        add('frontend_url', '前端 E2E 探测地址仅允许合法回环 HTTP(S) 地址（如 http://127.0.0.1:8000）。')
+        add(
+          'frontend_url',
+          '前端 E2E 探测地址仅允许合法回环 HTTP(S) 地址（如 http://127.0.0.1:8000）。',
+        )
     }
     if (!c.allowed_methods?.length) add('allowed_methods', '请至少选择一种允许方法')
     const names = new Set<string>()
@@ -384,8 +394,7 @@ export function validate(c: Config, rows: SampleRow[], profiles: Profile[]): Iss
       add('linter_config_path', '启用目标项目分层检查需在步骤 2 指定 .importlinter 路径', 1)
   }
   if (c.e2e_config?.enabled) {
-    if (!supportsE2E(c))
-      add('e2e_enabled', '纯静态模式不支持 Playwright 前端 E2E 探测', 2)
+    if (!supportsE2E(c)) add('e2e_enabled', '纯静态模式不支持 Playwright 前端 E2E 探测', 2)
     if (c.e2e_config.timeout_sec !== undefined) {
       const t = c.e2e_config.timeout_sec
       if (!Number.isSafeInteger(t) || t < 5 || t > 60)
@@ -402,16 +411,13 @@ export function validate(c: Config, rows: SampleRow[], profiles: Profile[]): Iss
       if (c.environment === 'prod')
         add('e2e_login_enabled', '生产环境自动禁用受控登录主流程验证', 2)
       else {
-        if (!lf.login_path.trim().startsWith('/'))
-          add('e2e_login_path', '登录路径须以 / 开头', 2)
+        if (!lf.login_path.trim().startsWith('/')) add('e2e_login_path', '登录路径须以 / 开头', 2)
         if (!lf.role.trim() || lf.role.trim() === 'anonymous')
           add('e2e_login_role', '受控登录角色不能为空或 anonymous', 2)
-        if (!lf.username_selector.trim())
-          add('e2e_username_selector', '请填写账号输入框选择器', 2)
+        if (!lf.username_selector.trim()) add('e2e_username_selector', '请填写账号输入框选择器', 2)
         if (!lf.pass_field_selector.trim())
           add('e2e_pass_field_selector', '请填写密文输入框选择器', 2)
-        if (!lf.submit_selector.trim())
-          add('e2e_submit_selector', '请填写登录提交按钮选择器', 2)
+        if (!lf.submit_selector.trim()) add('e2e_submit_selector', '请填写登录提交按钮选择器', 2)
         if (lf.success_path_prefix?.trim() && !lf.success_path_prefix.trim().startsWith('/'))
           add('e2e_success_path_prefix', '登录成功前缀须以 / 开头', 2)
       }

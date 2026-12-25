@@ -120,16 +120,18 @@ export function useAction() {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const active = useRef(false)
+  const controller = useRef<AbortController>(undefined)
   const live = useRef(true)
   useEffect(() => {
     live.current = true
     return () => {
       live.current = false
+      controller.current?.abort()
     }
   }, [])
   async function run(
     name: string,
-    execute: (live: () => boolean) => Promise<void>,
+    execute: (live: () => boolean, signal: AbortSignal) => Promise<void>,
     onError?: (e: unknown) => void,
   ) {
     if (active.current) return
@@ -137,7 +139,8 @@ export function useAction() {
     setBusy(name)
     setError('')
     try {
-      await execute(() => live.current)
+      const c = (controller.current = new AbortController())
+      await execute(() => live.current && !c.signal.aborted, c.signal)
     } catch (e) {
       if (live.current) {
         setError(explain(e))

@@ -14,10 +14,12 @@ import {
   loopback,
   type SampleRow,
 } from './domain.ts'
+import { PolicyFields } from './Exchange.tsx'
 import { RoleEditor } from './Secrets.tsx'
 import { Notice } from './ui.tsx'
 type Change = (patch: Partial<Config>) => void
 interface Inputs {
+  saved?: Config
   c: Config
   change: Change
   project?: string
@@ -314,10 +316,14 @@ export function Materials(props: Inputs) {
           <hr />
           <Samples {...props} />
           <hr />
+          {c.mode === 'blackbox' && (
+            <PolicyFields config={c} change={(blackbox_policy) => change({ blackbox_policy })} />
+          )}
           <h3>目标角色与认证</h3>
           <RoleEditor
             project={project}
-            rows={c.auth_profiles ?? []}
+            config={c}
+            saved={props.saved}
             change={(auth_profiles) => change({ auth_profiles })}
           />
         </>

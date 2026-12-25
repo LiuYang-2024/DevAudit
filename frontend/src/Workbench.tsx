@@ -6,12 +6,14 @@ import {
   decisions,
   readReport,
   reviewBody,
+  canPromote,
   stepFocus,
   unknownWrites,
   verdicts,
 } from './batchState.ts'
 import { Attempts, History, Pager, useSubmission, type Context } from './BatchUI.tsx'
 import { M3EvidenceBlocks } from './M3Evidence.tsx'
+import { ManageRules, memoryLabels } from './MemoryRules.tsx'
 import type { Evidence, Finding, Review, Verdict } from './types.ts'
 import { focusField, graphLink, Icon, Notice, Skeleton, useAction, useLoad } from './ui.tsx'
 
@@ -185,7 +187,7 @@ export function Workbench(ctx: Context & { initial?: string; initialPage?: numbe
         )}
       </section>
       <section className="detail stack" aria-label="证据详情面板">
-        {selected && ctx.initialPage && !result ? (
+        {selected && ctx.initialPage && !result && !rows.data ? (
           rows.error ? (
             <Notice>{rows.error}</Notice>
           ) : (
@@ -219,6 +221,7 @@ function EvidencePane({
   const { batch: b, epoch, refresh, locked } = ctx
   const [tab, setTab] = useState<number>()
   const [decision, choose] = useState<Review['decision']>()
+  const [promote, setPromote] = useState(false)
   const [reason, setReason] = useState('')
   const [attempt, setAttempt] = useState('')
   const [notice, setNotice] = useState('')
@@ -244,8 +247,13 @@ function EvidencePane({
   }, String(epoch))
   useEffect(() => {
     choose(undefined)
+    setPromote(false)
     setAttempt('')
-  }, [epoch])
+  }, [epoch, b.report_revision])
+  useEffect(() => {
+    if (!data.loading && data.data?.epoch === epoch && (notice || action.error))
+      focusField('review-result')
+  }, [data.loading, data.data, epoch, notice, action.error])
   const f = data.data?.item
   if (data.loading || (!data.error && data.data?.epoch !== epoch)) return <Skeleton />
   if (data.error || !f)
@@ -259,30 +267,44 @@ function EvidencePane({
   const allowed = ready || (offline && !!unknown.length)
   const busy = locked || !!action.busy
   const report = data.data?.report
+  const black = b.mode === 'blackbox'
+  const hit = report?.memory_hits?.find((h) => h.finding_id === id)
+  const rule = f.memory_rule_id ?? hit?.memory_rule_id
+  const applied = f.applied_memory_decision ?? hit?.applied_memory_decision
+  const effective =
+    hit?.effective ??
+    !f.reviews.some((r) => r.report_revision !== null && r.report_revision <= b.report_revision)
   const currentTab =
     tab ??
-    (f.checkpoint_id === 'CP-09' && f.exchange ? 3 : f.checkpoint_id === 'CP-04' && f.diff ? 2 : 0)
+    (f.checkpoint_id === 'CP-09' && f.exchange
+      ? 3
+      : f.checkpoint_id === 'CP-04' && f.diff
+        ? 2
+        : black
+          ? 1
+          : 0)
   const texts = [
-    f.code_location,
+    black ? null : f.code_location,
     f.requirement,
     f.diff,
     f.exchange && JSON.stringify(f.exchange, null, 2),
   ]
   function submit(item: Evidence) {
     if (!decision) return
-    const body = reviewBody(b, item, decision, reason, attempt)
+    const body = reviewBody(b, item, decision, reason, attempt, promote)
     if (!body) {
       action.setError(!reason.trim() ? '请填写复核理由。' : '请选择关联的未知写尝试。')
       focusField(!reason.trim() ? 'review-reason' : 'review-attempt')
       return
     }
     setNotice('')
+    setPromote(false)
     onBusy(true)
     void action
       .run(
         'review',
-        async (live) => {
-          const result = await api.review(id, body, intent)
+        async (live, signal) => {
+          const result = await api.review(id, body, intent, signal)
           if (!live()) return
           setNotice(
             result.report_revision === null
@@ -298,6 +320,12 @@ function EvidencePane({
           await refresh()
         },
         (e) => {
+          if (e instanceof ApiError && e.problem.code === 'MEMORY_RULE_CONFLICT') {
+            intent.reset()
+            action.setError(
+              '记忆规则冲突，本次复核未保存。请先管理已有规则，或重新选择决定并取消勾选，仅提交复核。',
+            )
+          }
           if (e instanceof ApiError && e.problem.code === 'BATCH_VERSION_CONFLICT') {
             intent.reset()
             action.setError('报告修订已变化，已停止提交。请核对最新报告与历史后重新选择结论。')
@@ -319,10 +347,26 @@ function EvidencePane({
           <Tags item={f} />
         </div>
         <h2>{f.title}</h2>
+        {black && <p>仅基于契约与运行态观测</p>}
+        {rule && applied && (
+          <section className="paper stack">
+            <h3>
+              {effective ? '由人工记忆规则生效（可随时停用）' : '曾命中 · 本修订以人工复核为准'}
+            </h3>
+            <div className="between">
+              <span>
+                {rule} · {memoryLabels[applied]} · r{b.report_revision}
+              </span>
+              <ManageRules project={b.project_id} label="管理规则" historical={rule} />
+            </div>
+          </section>
+        )}
         {(f.checkpoint_id === 'CP-04' || !!f.locations?.length) && (
           <div className="grid gap-3 lg:grid-cols-2 my-3">
             {['手工文档', '实现 / 契约'].map((title, i) => {
-              const side = f.locations?.filter((l) => (l.kind === 'md') === (i === 0))
+              const side = f.locations?.filter(
+                (l) => (!black || l.kind !== 'ast') && (l.kind === 'md') === (i === 0),
+              )
               return (
                 <section key={title} className="paper">
                   <h3>{title}</h3>
@@ -342,7 +386,8 @@ function EvidencePane({
                           >
                             <code>
                               {l.ref}
-                              {l.start &&
+                              {!black &&
+                                l.start &&
                                 ' · L' + l.start + (l.end && l.end !== l.start ? '–' + l.end : '')}
                             </code>
                             <Icon name="arrow_downward" />
@@ -363,11 +408,14 @@ function EvidencePane({
         </p>
       </div>
       <div className="evidence-tabs" aria-label="证据分区">
-        {['代码位置', '需求原文', '契约差异', '脱敏实跑报文'].map((t, i) => (
-          <button key={t} aria-pressed={i === currentTab} onClick={() => setTab(i)}>
-            {t}
-          </button>
-        ))}
+        {['代码位置', '需求原文', '契约差异', '脱敏实跑报文'].map(
+          (t, i) =>
+            (!black || i !== 0) && (
+              <button key={t} aria-pressed={i === currentTab} onClick={() => setTab(i)}>
+                {t}
+              </button>
+            ),
+        )}
       </div>
       <div className="paper" id="evidence-content" tabIndex={-1}>
         {!currentTab && <p className="border-b pb-2 mb-2">{f.location_ref ?? '暂无定位'}</p>}
@@ -393,7 +441,7 @@ function EvidencePane({
           </div>
         )}
       </div>
-      {!!f.retrieved_chunks?.length && (
+      {!black && !!f.retrieved_chunks?.length && (
         <details open className="paper stack" aria-label="Code RAG 命中代码片段">
           <summary className="row">
             <strong>Code RAG 命中代码片段（{f.retrieved_chunks.length}）</strong>
@@ -422,7 +470,10 @@ function EvidencePane({
           </div>
         </details>
       )}
-      <M3EvidenceBlocks batchId={b.batch_id} finding={f} />
+      <M3EvidenceBlocks
+        batchId={b.batch_id}
+        finding={black ? { ...f, linter_evidence: null } : f}
+      />
       <div>
         <h3 className="mb-2">关联执行尝试</h3>
         <Attempts items={f.attempts_summary} />
@@ -444,7 +495,11 @@ function EvidencePane({
                 : '没有可核对且带尝试 ID 的未知写结果。'
               : '报告就绪后可复核，当前阶段禁止操作。'}
         </p>
-        <Notice tone="pass">{notice}</Notice>
+        <div id="review-result" tabIndex={-1}>
+          <Notice tone="pass">{notice}</Notice>
+          <Notice>{action.error}</Notice>
+          {!rule && <ManageRules project={b.project_id} label="管理规则" />}
+        </div>
         <div className="row">
           {(Object.keys(decisions) as Review['decision'][]).map((d) => (
             <button
@@ -455,6 +510,7 @@ function EvidencePane({
               aria-pressed={d === decision}
               className={d === decision ? 'primary' : ''}
               onClick={() => {
+                setPromote(false)
                 choose(d)
                 setAttempt('')
                 action.setError('')
@@ -493,6 +549,25 @@ function EvidencePane({
                 onChange={(e) => setReason(e.target.value)}
               />
             </label>
+            {canPromote(b, f, decision) && decision ? (
+              <div className="stack">
+                <small>
+                  {b.project_id} · {f.role ?? '角色未记录'} · {f.checkpoint_id} ·{' '}
+                  {decisions[decision]}。仅精确匹配的后续发现可使用，原扫描事实仍保留。
+                </small>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={promote}
+                    disabled={busy}
+                    onChange={(e) => setPromote(e.target.checked)}
+                  />
+                  将本次决定记为当前项目规则
+                </label>
+              </div>
+            ) : (
+              <small>仅可将报告就绪且具备精确匹配条件的豁免或误报记为规则。</small>
+            )}
             <button
               className="primary self-end"
               disabled={busy || !decision}
@@ -502,7 +577,6 @@ function EvidencePane({
             </button>
           </>
         )}
-        <Notice>{action.error}</Notice>
       </div>
       <div>
         <h3>复核历史</h3>

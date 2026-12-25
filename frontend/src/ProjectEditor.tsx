@@ -63,6 +63,8 @@ import {
 import { Materials } from './Materials.tsx'
 import { Models } from './Models.tsx'
 
+import { ManageRules } from './MemoryRules.tsx'
+import { invalidateTarget, policyIssues, sameTarget } from './exchange.ts'
 const steps = ['基线与模式', '材料与运行', '策略与核对']
 type Change = (patch: Partial<Config>) => void
 
@@ -353,9 +355,7 @@ function Policy({
           />
           启用 Code RAG（AST 语义分块 + 需求↔代码检索）
         </label>
-        {!canCodeRag && (
-          <small>黑盒或无源码目录不支持代码分块，可独立启用轻量 GraphRAG。</small>
-        )}
+        {!canCodeRag && <small>黑盒或无源码目录不支持代码分块，可独立启用轻量 GraphRAG。</small>}
         <label>
           Top-K 召回上限（1–20，开启 Code RAG 时可编辑）
           <input
@@ -535,9 +535,7 @@ function Policy({
                     <button
                       type="button"
                       aria-label={'移除第 ' + (i + 1) + ' 条路由'}
-                      onClick={() =>
-                        updateE2E({ routes: e2e.routes.filter((_, j) => j !== i) })
-                      }
+                      onClick={() => updateE2E({ routes: e2e.routes.filter((_, j) => j !== i) })}
                     >
                       移除
                     </button>
@@ -723,8 +721,14 @@ function subscribeAuth(handler: () => void) {
   }
 }
 
-export function ProjectEditor({ id }: { id?: string }) {
-  const detail = useLoad(async (signal) => (id ? api.project(id, signal) : null), id ?? '')
+export function ProjectEditor({ id, dirty }: { id?: string; dirty?: { current: boolean } }) {
+  const detail = useLoad(async (signal) => {
+    if (!id) return null
+    const project = await api.project(id, signal)
+    if (project.project_id !== id)
+      throw new ApiError(404, { code: 'NOT_FOUND', message: '项目不可用' })
+    return project
+  }, id ?? '')
   const profiles = useLoad((signal) => collect(api.profiles, signal))
   const stopped = useSyncExternalStore(subscribeAuth, () => authSignal.aborted)
   const [c, setConfig] = useState<Config>(() => draft())
@@ -741,6 +745,10 @@ export function ProjectEditor({ id }: { id?: string }) {
   const currentId = useRef(id)
   currentId.current = id
   const action = useAction()
+  const preserve = useRef<Config | undefined>(undefined)
+  const [conflicting, setConflicting] = useState<string[]>([])
+  const unbound = useRef<AuthDraft[]>([])
+  type AuthDraft = { index: number; row: NonNullable<Config['auth_profiles']>[number] }
   const original = detail.data?.config
   const routing = routingOverride ?? detail.data?.routing
   useEffect(() => {
@@ -753,8 +761,38 @@ export function ProjectEditor({ id }: { id?: string }) {
   }, [id])
   useEffect(() => {
     if (original) {
-      setConfig(draft(original))
-      setRows(samples(original))
+      const latest = draft(original)
+      const base = preserve.current
+      preserve.current = undefined
+      if (base) {
+        const merged = { ...latest }
+        const changed: string[] = []
+        for (const key of Object.keys({ ...base, ...c }) as (keyof Config)[]) {
+          const old = JSON.stringify(base[key]),
+            local = JSON.stringify(c[key]),
+            remote = JSON.stringify(latest[key])
+          if (local === old) continue
+          Object.assign(merged, { [key]: c[key] })
+          if (remote !== old && local !== remote) changed.push(key)
+        }
+        if (
+          JSON.stringify(rows) !== JSON.stringify(samples(base)) &&
+          JSON.stringify(samples(base)) !== JSON.stringify(samples(latest)) &&
+          JSON.stringify(rows) !== JSON.stringify(samples(latest))
+        )
+          changed.push('sample_vars')
+        setConflicting(changed)
+        setConfig(invalidateTarget(c, merged))
+        if (JSON.stringify(rows) === JSON.stringify(samples(base))) setRows(samples(latest))
+      } else {
+        if (unbound.current.length) {
+          latest.auth_profiles = [...(latest.auth_profiles ?? [])]
+          for (const { index, row } of unbound.current) latest.auth_profiles.splice(index, 0, row)
+          unbound.current = []
+        }
+        setConfig(latest)
+        setRows(samples(original))
+      }
       setRoutingOverride(undefined)
     }
   }, [original])
@@ -768,7 +806,9 @@ export function ProjectEditor({ id }: { id?: string }) {
         return {
           ...current,
           auth_profiles: [],
-          ...(current.e2e_config ? { e2e_config: { ...current.e2e_config, login_flow: null } } : {}),
+          ...(current.e2e_config
+            ? { e2e_config: { ...current.e2e_config, login_flow: null } }
+            : {}),
         }
       })
     }
@@ -784,11 +824,27 @@ export function ProjectEditor({ id }: { id?: string }) {
   const cvConflict = crossVerifyConflict(c, routing, models)
   const routingConflict = embConflict || cvConflict
   const blocked = conflicts(c, selected)
-  const issues = validate(c, rows, models)
+  const issues = [...validate(c, rows, models), ...policyIssues(c)]
+  const pending = (c.auth_profiles ?? []).flatMap((row, index) =>
+    row.secret_ref ? [] : [{ index, row }],
+  )
+  const savingTarget = !!id && !!original && !sameTarget(c, original)
+  if (c.mode !== 'static_only' && !savingTarget && pending.length)
+    issues.push({
+      step: 1,
+      field: 'role-' + pending[0].index,
+      message: '请为角色补填或重新换取凭证，或移除未绑定角色。',
+    })
   const body = serialize(c, rows)
   if (body.exclude_globs) body.exclude_globs = body.exclude_globs.filter((s) => s.trim())
   const unchanged =
     !!original && JSON.stringify(body) === JSON.stringify(serialize(draft(original)))
+  useEffect(() => {
+    if (!dirty || detail.loading || detail.error) return
+    dirty.current = id
+      ? !unchanged
+      : JSON.stringify(c) !== JSON.stringify(draft()) || rows.length > 0
+  }, [dirty, id, unchanged, c, rows, detail.loading, detail.error])
   const preview = capabilities(
     c,
     !!runtime?.reachable && !!runtime.build_ref,
@@ -827,7 +883,7 @@ export function ProjectEditor({ id }: { id?: string }) {
       if (!supportsCrossVerify(next) && next.cross_verify_config?.enabled) {
         next.cross_verify_config = { ...next.cross_verify_config, enabled: false }
       }
-      return next
+      return invalidateTarget(current, next)
     })
     setSaved(false)
     setRoutingNotice('')
@@ -838,7 +894,7 @@ export function ProjectEditor({ id }: { id?: string }) {
     const projectId = id
     const currentRouting = routing
     setRoutingNotice('')
-    action.run('fallback', async (live) => {
+    action.run('fallback', async (live, signal) => {
       try {
         const nextRouting = await api.saveRouting({
           project_id: projectId,
@@ -859,7 +915,7 @@ export function ProjectEditor({ id }: { id?: string }) {
         if (!(e instanceof ApiError) || e.status !== 409) throw e
         if (!live() || authSignal.aborted || currentId.current !== projectId) return
         try {
-          const latest = await api.project(projectId)
+          const latest = await api.project(projectId, signal)
           if (!live() || authSignal.aborted || currentId.current !== projectId) return
           if (latest.routing) setRoutingOverride(latest.routing)
           action.setError(
@@ -886,7 +942,7 @@ export function ProjectEditor({ id }: { id?: string }) {
   }
   function fix() {
     const fixed = applyCorrections(c, blocked)
-    setConfig(fixed)
+    setConfig(invalidateTarget(c, fixed))
     setSaved(false)
     action.setError('')
     if (fixed.base_url !== c.base_url || fixed.openapi_ref !== c.openapi_ref) {
@@ -993,24 +1049,41 @@ export function ProjectEditor({ id }: { id?: string }) {
       locate(issues[0])
       return
     }
+    if (conflicting.length) {
+      focusField('resolve-config')
+      return
+    }
+    if (pending.length && savingTarget && body.auth_profiles) {
+      if (
+        !window.confirm(
+          '目标已变更。保存将解除未绑定角色的原凭证，保留本地角色草稿，之后需重新绑定。继续保存？',
+        )
+      )
+        return
+      body.auth_profiles = body.auth_profiles.filter((r) => r.secret_ref)
+    }
     action.run(
       'save',
-      async (live) => {
+      async (live, signal) => {
         const project = id
-          ? await api.saveProject(id, body)
-          : await api.createProject(body, intent.current)
+          ? await api.saveProject(id, body, signal)
+          : await api.createProject(body, intent.current, signal)
         if (!live()) return
         if (!id) {
+          if (dirty) dirty.current = false
           location.hash = settings(project.project_id)
           return
         }
+        if (savingTarget && body.auth_profiles) unbound.current = pending
         setSaved(true)
         detail.refresh()
       },
       (e) => {
         if (!(e instanceof ApiError) || e.status >= 500 || e.status === 409) {
-          if (id) detail.refresh()
-          else setReconcile(true)
+          if (id) {
+            preserve.current = original && draft(original)
+            detail.refresh()
+          } else setReconcile(true)
         } else locateError(e)
       },
     )
@@ -1048,6 +1121,7 @@ export function ProjectEditor({ id }: { id?: string }) {
             : '先建立项目，再探测服务和绑定角色凭证。'
         }
       >
+        {id && <ManageRules project={id} />}
         <a className="btn" href="#/">
           取消
         </a>
@@ -1079,6 +1153,7 @@ export function ProjectEditor({ id }: { id?: string }) {
                 c,
                 change,
                 project: id,
+                saved: original,
                 rows,
                 setRows: (r) => {
                   setRows(r)
@@ -1184,6 +1259,49 @@ export function ProjectEditor({ id }: { id?: string }) {
               </div>
             </Notice>
           )}
+          {!!conflicting.length && (
+            <Notice tone="review">
+              服务端与本地同时修改了 {conflicting.join('、')}。请核对后选择。
+              <div className="fields">
+                {[c, original].map((side, i) => (
+                  <div key={i}>
+                    <strong>{i ? '服务端配置' : '本地草稿'}</strong>
+                    {conflicting.map((k) => {
+                      const value = side?.[k as keyof Config]
+                      return (
+                        <p key={k}>
+                          {k} ·{' '}
+                          {k === 'auth_profiles'
+                            ? side?.auth_profiles?.map((r) => r.role + ' / ' + r.type).join('、') ||
+                              '无'
+                            : k === 'blackbox_policy' ||
+                                typeof value === 'number' ||
+                                typeof value === 'boolean' ||
+                                ['mode', 'name', 'environment', 'version_ref'].includes(k)
+                              ? (JSON.stringify(value) ?? '未设置')
+                              : '内容有变更'}
+                        </p>
+                      )
+                    })}
+                  </div>
+                ))}
+              </div>
+              <button id="resolve-config" onClick={() => setConflicting([])}>
+                保留本地修改
+              </button>
+              <button
+                onClick={() => {
+                  if (original) {
+                    setConfig(draft(original))
+                    setRows(samples(original))
+                    setConflicting([])
+                  }
+                }}
+              >
+                放弃草稿，使用服务端配置
+              </button>
+            </Notice>
+          )}
           <Notice>{action.error}</Notice>
           {reconcile && (
             <Notice tone="missing">
@@ -1219,7 +1337,7 @@ export function ProjectEditor({ id }: { id?: string }) {
           {action.busy && (
             <p role="status">{action.busy === 'probe' ? '正在探测…' : '正在保存…'}</p>
           )}
-          <div className="between border-t pt-4">
+          <div className="between border-t pt-4 editor-actions">
             <button disabled={!step} onClick={() => setStep(step - 1)}>
               上一步
             </button>

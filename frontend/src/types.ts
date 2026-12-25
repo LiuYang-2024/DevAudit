@@ -48,7 +48,48 @@ export interface ScopedSample {
   param_name: string
   value: string
 }
+export type LoginExchange = {
+  endpoint_path: string
+  method: 'POST'
+  content_type: 'json' | 'form'
+  body_template: { account_field: string; pass_field: string }
+  extract_from: 'json_path' | 'cookie' | 'header'
+  extract_key: string
+  inject_as: 'bearer' | 'header' | 'cookie'
+  inject_name?: string
+}
+export type BlackboxPolicy = {
+  rate_limit_rps?: number
+  readonly_max_retries?: number
+  max_response_bytes?: number
+  timeout_sec?: number
+}
+export type MemoryDecision = 'mark_false_positive' | 'approve_exception'
+export interface MemoryRule {
+  memory_rule_id: string
+  project_id: string
+  checkpoint_id: string
+  category: string
+  operation: string | null
+  req_id: string | null
+  role: string | null
+  decision: MemoryDecision
+  reason: string
+  source_review_id: string
+  enabled: boolean
+  version: number
+  created_at: string
+  updated_at: string
+}
+export type MemoryAction = 'disable' | 'enable' | 'delete'
+export type MemoryHit = {
+  finding_id: string
+  memory_rule_id: string
+  applied_memory_decision: MemoryDecision
+  effective: boolean
+}
 export interface Auth {
+  login_exchange?: LoginExchange
   role: string
   type: 'bearer' | 'cookie' | 'api_key_header'
   header_name?: string
@@ -60,11 +101,7 @@ export interface RetrievalConfig {
   top_k?: number
 }
 export type RetrievalMode =
-  | 'disabled'
-  | 'lexical_ast'
-  | 'local_hybrid'
-  | 'external_embedding'
-  | (string & {})
+  'disabled' | 'lexical_ast' | 'local_hybrid' | 'external_embedding' | (string & {})
 export interface RetrievalConfigSnapshot {
   code_rag_enabled: boolean
   graph_rag_enabled: boolean
@@ -113,6 +150,7 @@ export interface AIUsage {
   token_source: 'provider_usage' | 'unavailable' | (string & {})
 }
 export interface Config {
+  blackbox_policy?: BlackboxPolicy
   name: string
   version_ref: string
   mode: Mode
@@ -181,11 +219,18 @@ export interface RuntimeProbe {
   duration_ms: number
   build_ref: string | null
 }
-export type SecretInput = { value: string } & (
-  | { scope: 'ai'; ai_profile_id?: string }
-  | { scope: 'target'; project_id: string; role: string; secret_ref?: string; batch_id?: never }
-  | { scope: 'target'; batch_id: string; role: string; project_id?: never; secret_ref?: never }
-)
+export type SecretInput =
+  | {
+      scope: 'login_exchange'
+      project_id: string
+      role: string
+      value: { account_input: string; pass_input: string }
+    }
+  | ({ value: string } & (
+      | { scope: 'ai'; ai_profile_id?: string }
+      | { scope: 'target'; project_id: string; role: string; secret_ref?: string; batch_id?: never }
+      | { scope: 'target'; batch_id: string; role: string; project_id?: never; secret_ref?: never }
+    ))
 export interface Secret {
   secret_ref: string
   secret_mask: string
@@ -219,6 +264,8 @@ export interface SelfCheck {
 export type ContractConsistency = 'verified_match' | 'unverifiable' | 'mismatch_detected'
 export type BuildConsistency = ContractConsistency | 'user_declared_only'
 export interface Batch {
+  blackbox_policy?: BlackboxPolicy
+  login_exchange_roles?: string[]
   routing?: Routing
   missing_ai_profile_ids?: string[]
   batch_id: string
@@ -274,6 +321,9 @@ export interface BatchEvent {
   message: string
 }
 export interface Finding {
+  memory_rule_id?: string | null
+  applied_memory_decision?: MemoryDecision | null
+  role?: string | null
   finding_id: string
   checkpoint_id: string
   req_id: string | null
@@ -338,6 +388,7 @@ type Decision =
       attempt_id?: string | null
     }
 export type Review = Decision & {
+  promote_to_memory?: boolean
   finding_id: string
   report_revision: number | null
   reason: string
@@ -345,11 +396,15 @@ export type Review = Decision & {
   created_at: string
 }
 export type ReviewInput = { reason: string } & (
-  | (Decision & { expected_report_revision: number; expected_version?: never })
+  | (Decision & {
+      promote_to_memory?: boolean
+      expected_report_revision: number
+      expected_version?: never
+    })
   | (Resolution & { expected_version: number; expected_report_revision?: never })
 )
 export type ReviewResult =
-  | { report_revision: number; delivery_recommendation: Delivery }
+  | { report_revision: number; memory_rule_id?: string; delivery_recommendation: Delivery }
   | { report_revision: null; resolved_attempt_id: string; batch_status: 'CANCELLED' | 'FAILED' }
 export interface RetrievedChunk {
   chunk_id: string
@@ -442,6 +497,7 @@ export interface CrossVerifySummary {
   opinions: CrossVerifyOpinion[]
 }
 export interface Evidence extends Finding {
+  memory_eligible?: boolean
   locations?: Location[]
   requirement: string | null
   diff: string | null
@@ -530,6 +586,9 @@ export type Resume = { expected_version: number } & (
     }
 )
 export interface Report {
+  mode?: Mode
+  observation_boundary?: string | null
+  memory_hits?: MemoryHit[]
   batch_id: string
   report_revision: number
   delivery_recommendation: Delivery
@@ -631,19 +690,9 @@ export interface Comparison {
   changes: Page<Change>
 }
 export type GraphNodeKind =
-  | 'requirement'
-  | 'openapi_op'
-  | 'code_route'
-  | 'code_symbol'
-  | 'test_case'
-  | 'finding'
+  'requirement' | 'openapi_op' | 'code_route' | 'code_symbol' | 'test_case' | 'finding'
 export type GraphEdgeRelation =
-  | 'DECLARES_OP'
-  | 'IMPLEMENTS_OP'
-  | 'DEPENDS_ON'
-  | 'TESTED_BY'
-  | 'EVIDENCES'
-  | 'RETRIEVED_FOR'
+  'DECLARES_OP' | 'IMPLEMENTS_OP' | 'DEPENDS_ON' | 'TESTED_BY' | 'EVIDENCES' | 'RETRIEVED_FOR'
 export type GraphEdgeOrigin = 'deterministic' | 'retrieved'
 export type BrokenLinkType =
   | 'req_unmapped'

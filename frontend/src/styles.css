@@ -627,3 +627,42 @@ dialog:has(.quick) {
     gap: 8px;
   }
 }
+
+dialog:has(.rules) {
+  margin: 0 0 0 auto;
+  width: min(100vw, 640px);
+  height: 100dvh;
+  max-height: 100dvh;
+  max-width: 100vw;
+  border-radius: 0;
+  overflow-wrap: anywhere;
+}
+.rules footer {
+  position: sticky;
+  bottom: 0;
+  padding-block: 12px;
+  background: white;
+}
+@media (max-width: 767px) {
+  dialog:has(.rules) {
+    width: 100vw;
+    padding: 16px;
+  }
+  .exchange .fields,
+  .policy-fields.fields {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 767px) {
+  .editor-actions {
+    position: sticky;
+    bottom: 0;
+    background: white;
+    padding-block: 12px;
+    border-top: 1px solid #e4e4e7;
+  }
+  .editor :is(input, select, textarea) {
+    scroll-margin-block: 100px;
+  }
+}
