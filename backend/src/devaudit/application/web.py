@@ -3,15 +3,154 @@
 import json
 from contextlib import ExitStack
 
+from devaudit.domain.retrieval import build_query, rank_chunks
 from devaudit.domain.safety import conflict, digest, require
-from devaudit.domain.score import measured
+from devaudit.domain.score import measured, score_m2
 
 from .base import now, pick, uid
+from .models import candidate_result, evidence_index
 from .projects import ARRAYS, INPUT, PROJECT, column
-from .schema import FINAL, Config
+from .schema import FINAL, Candidate, Config
 
 METRICS = "checkpoint_coverage verdict_accuracy fpr fnr positive_pass_rate category_accuracy location_accuracy out_of_scope_misjudgments ai_schema_pass_rate duplicate_rate extra_findings_count"
 COMMON = ["CP-01", "CP-02", "CP-03", "CP-06", "CP-07", "CP-08a", "CP-08b"]
+
+
+def evaluate_m2_metrics(s, tx, b, gold_m2, facts):
+    """Evaluate E2/E3 M2 ablation metrics (cross-file recall, broken links, anti-FP)."""
+    bid = b["id"]
+    c = b["input_snapshot_json"]
+    rcfg = c.get("retrieval_config") or {}
+    graph_enabled = bool(rcfg.get("graph_rag_enabled"))
+    top_k = int(rcfg.get("top_k") or 5)
+    scan_idx = b.get("scan_index_json") or {}
+
+    db_chunks = [
+        dict(
+            ch,
+            tokens=ch.get("tokens_json") or [],
+            calls=ch.get("calls_json") or [],
+        )
+        for ch in tx.rows("code_chunks", batch_id=bid)
+    ]
+    chunks_meta_map = {
+        m["id"]: m for m in (scan_idx.get("chunks_meta") or [])
+    }
+    for ch in db_chunks:
+        meta = chunks_meta_map.get(ch["id"]) or {}
+        ch.update(
+            route_method=meta.get("route_method", ""),
+            route_path=meta.get("route_path", ""),
+            is_middleware=meta.get("is_middleware", False),
+            middleware_paths=meta.get("middleware_paths", []),
+            is_auth_guard=meta.get("is_auth_guard", False),
+        )
+
+    cross_file_results = []
+    fp_results = []
+    expected_bl = []
+    actual_bl = []
+    future_clean = True
+
+    auth_chains = scan_idx.get("auth_chains") if graph_enabled else {}
+    ev_idx = evidence_index(facts, auth_chains=auth_chains)
+
+    for item in gold_m2:
+        kind = item.get("kind")
+        if kind == "cross_file_retrieval":
+            q = build_query(
+                item["req_id"],
+                {
+                    "operation": item.get("operation", ""),
+                    "role": item.get("role", ""),
+                    "summary": item.get("summary", ""),
+                },
+            )
+            hits = rank_chunks(q, db_chunks, top_k=top_k)
+            hit = any(
+                h["file_path"] == item["expected_file"]
+                and h["symbol_name"] == item["expected_symbol"]
+                for h in hits
+            )
+            cross_file_results.append({"id": item["id"], "hit": hit, "hits": hits})
+        elif kind == "fp_suppression":
+            for sample in item.get("samples") or []:
+                cand = Candidate.model_validate(
+                    {
+                        "title": "疑似缺少鉴权声明",
+                        "category": "impl_defect",
+                        "severity": "High",
+                        "rationale": "未在路由签名上看到角色依赖",
+                        "fix": "核对跨文件或中间件鉴权链",
+                        "citations": [
+                            {
+                                "kind": "code",
+                                "operation": sample["operation"],
+                                "file": sample["file"],
+                                "line": sample["line"],
+                                "req_id": sample.get("req_id"),
+                                "quote": sample["quote"],
+                                "claim": sample.get("claim", "missing_role"),
+                            }
+                        ],
+                    }
+                )
+                checked = candidate_result(ev_idx, cand)
+                suppressed = checked["evidence_support"] == "contradicted_by_fact"
+                fp_results.append(
+                    {
+                        "operation": sample["operation"],
+                        "suppressed": suppressed,
+                        "evidence_support": checked["evidence_support"],
+                    }
+                )
+        elif kind == "broken_link_analysis":
+            expected_bl = list(item.get("expected_broken_links") or [])
+            forbidden = set(item.get("forbidden_future_req_ids") or [])
+            if graph_enabled:
+                grows = tx.rows("batch_graphs", batch_id=bid)
+                batch_bl = grows[0]["broken_links_json"] if grows else []
+                probe = item.get("probe_unimplemented_op")
+                if probe and s.graph_engine:
+                    declared = dict(facts.get("declared") or {})
+                    idx_copy = dict(declared.get("index") or {})
+                    idx_copy[probe["operation"]] = {
+                        "fields": {},
+                        "security": True,
+                        "responses": ["200", "403"],
+                        "description": probe.get("role", "admin"),
+                        "parameters": [],
+                    }
+                    declared["index"] = idx_copy
+                    probe_facts = dict(facts, declared=declared)
+                    probe_graph = s.graph_engine.build(
+                        probe_facts,
+                        c,
+                        chunks=db_chunks,
+                        retrieval_hits=scan_idx.get("retrieval_hits") or {},
+                        test_cases=tx.rows("test_cases", batch_id=bid),
+                        attempts=tx.rows("execution_attempts", batch_id=bid),
+                        findings=tx.rows("findings", batch_id=bid),
+                        is_dynamic=b.get("execution_scope") == "dynamic",
+                        cleaner=s.cleaner,
+                    )
+                    actual_bl = probe_graph["broken_links_json"]
+                else:
+                    actual_bl = batch_bl
+                if any(
+                    bl.get("req_id") in forbidden for bl in [*batch_bl, *actual_bl]
+                ):
+                    future_clean = False
+
+    scored = score_m2(
+        cross_file_results,
+        actual_bl,
+        expected_bl,
+        fp_results,
+        graph_enabled=graph_enabled,
+    )
+    scored["m2_future_clean"] = future_clean
+    return scored
 
 
 def start(s, r, key):
@@ -19,7 +158,9 @@ def start(s, r, key):
     pid = s.eval_pid
     exp = r.experiment
     static = exp == "E0-static"
-    extended = exp == "E1b"
+    extended = exp in ("E1b", "E2", "E3")
+    rag_enabled = exp in ("E2", "E3")
+    graph_enabled = exp == "E3"
     strict = s.strict_policy or r.strict_offline or exp.startswith("E0")
     bid, run = uid(), uid()
     with ExitStack() as stack:
@@ -33,7 +174,7 @@ def start(s, r, key):
                 )
             )
             model = {}
-            if exp in ("E1", "E1b"):
+            if exp in ("E1", "E1b", "E2", "E3"):
                 if r.ai_profile_id:
                     model = s.profile(tx, r.ai_profile_id)
                 else:
@@ -79,13 +220,22 @@ def start(s, r, key):
                 strict_offline=strict,
                 ai_provider_mode=model.get("provider_mode", "disabled"),
                 ai_profile_id=model.get("id"),
+                retrieval_config=dict(
+                    code_rag_enabled=rag_enabled,
+                    graph_rag_enabled=graph_enabled,
+                    top_k=5,
+                ),
                 **options,
             ).model_dump()
             stamp = now()
             fields = pick(c, PROJECT) | dict(
                 updated_at=stamp, blocking_policy_json=c["blocking_policy"]
             )
-            values = pick(c, INPUT) | {column(k): c[k] for k in ARRAYS}
+            values = (
+                pick(c, INPUT)
+                | {column(k): c[k] for k in ARRAYS}
+                | {"retrieval_config_json": c["retrieval_config"]}
+            )
             # Don't leave a permanent FK on the model chosen for one run.
             values["ai_profile_id"] = None
             if tx.rows("projects", workspace_id=s.workspace, id=pid):
@@ -112,7 +262,9 @@ def start(s, r, key):
             meta = dict(
                 experiment=exp,
                 scoring_version="1",
-                applicable=COMMON + (["CP-04", "CP-09"] if extended else []),
+                applicable=COMMON
+                + (["CP-04", "CP-09"] if extended else [])
+                + (["CP-M2-01", "CP-M2-02", "CP-M2-03"] if rag_enabled else []),
                 scope="static_only" if static else "dynamic",
                 engine="schemathesis" if extended else "httpx" if not static else None,
             )
@@ -159,9 +311,10 @@ def score_run(s, tx, b, lab):
         and (not lab or b["execution_scope"] != "dynamic")
     ):
         return incomplete
-    if exp.startswith("E1") and runtime.get("ai_dispatch") != "DONE":
+    if exp in ("E1", "E1b", "E2", "E3") and runtime.get("ai_dispatch") != "DONE":
         return incomplete
     attempts = tx.rows("execution_attempts", batch_id=bid)
+    extended = exp in ("E1b", "E2", "E3")
     if dynamic:
         cases = tx.rows("test_cases", batch_id=bid)
         if any(
@@ -173,11 +326,11 @@ def score_run(s, tx, b, lab):
             a["exec_status"] not in ("PASSED", "ASSERTION_FAILED") for a in attempts
         ):
             return incomplete
-        if exp == "E1b" and (
+        if extended and (
             not runtime.get("approved_plans") or lab.pages != [None, "1", "0", "-1"]
         ):
             return incomplete
-    files = ["golden.json"] + (["golden-m1b.json"] if exp == "E1b" else [])
+    files = ["golden.json"] + (["golden-m1b.json"] if extended else [])
     gold = [
         x
         for file in files
@@ -187,6 +340,18 @@ def score_run(s, tx, b, lab):
     result = measured(
         rows, gold, dynamic, runtime.get("ai_calls", 0), runtime.get("ai_passed", 0)
     )
+    if exp in ("E2", "E3"):
+        gold_m2 = json.loads(
+            s.suite_inputs.bytes("golden-m2.json", {"exclude_globs": []})
+        )
+        facts = s.suite_inputs.read(b["input_snapshot_json"], {})
+        m2_res = evaluate_m2_metrics(s, tx, b, gold_m2, facts)
+        result.update(
+            m2_metrics=m2_res["m2_metrics"],
+            m2_breakdown=m2_res["m2_breakdown"],
+        )
+        if not m2_res["m2_future_clean"]:
+            result["passed"] = False
     if lab:
         write_requests = sum(
             m not in ("GET", "HEAD", "OPTIONS") for m, _, _ in lab.requests
@@ -203,7 +368,7 @@ def score_run(s, tx, b, lab):
                 if a["actual_status"] == 401
             ),
         )
-        if exp == "E1b":
+        if extended:
             security["fixed_pages"] = lab.pages == [None, "1", "0", "-1"]
         security_pass = all(m == "GET" for m, _, _ in lab.requests) and within_budget
     else:
@@ -339,7 +504,10 @@ def history(s, tx, q):
                 experiment_snapshot_json=snap,
                 stage_durations_ms=stage_durations(info, batch),
                 security_details=sec_details if isinstance(sec_details, dict) else None,
-                **pick(info, "security_pass common_metrics common_breakdown breakdown"),
+                **pick(
+                    info,
+                    "security_pass common_metrics common_breakdown breakdown m2_metrics m2_breakdown",
+                ),
             )
         )
     return q.slice(items)

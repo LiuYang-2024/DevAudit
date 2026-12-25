@@ -74,10 +74,36 @@ def lab(root, *, teaching_pages=False):
             keys=target.keys,
             requests=target.requests,
             model_calls=[],
+            embedding_calls=[],
             authenticated=[],
             reply={"candidates": []},
             model_key=uuid4().hex,
         )
+
+        @mock.post("/v1/embeddings")
+        @mock.post("/api/embed")
+        async def embed(request: Request):
+            packet = await request.json()
+            state.embedding_calls.append(packet)
+            texts = packet.get("input") or []
+            vectors = []
+            for text in texts:
+                s = str(text).lower()
+                vectors.append(
+                    [
+                        float("admin" in s or "policy" in s or "guard" in s),
+                        float("archive" in s or "service" in s or "report" in s),
+                        float("audit" in s or "middleware" in s),
+                        float(max(1, len(s) % 7)) / 7.0,
+                    ]
+                )
+            if request.url.path == "/api/embed":
+                return {"embeddings": vectors}
+            return {
+                "data": [
+                    {"index": idx, "embedding": vec} for idx, vec in enumerate(vectors)
+                ]
+            }
 
         @mock.post("/v1/chat/completions")
         @mock.post("/api/chat")

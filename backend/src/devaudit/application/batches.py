@@ -1,15 +1,17 @@
+import asyncio
 from time import monotonic
 
 from devaudit.application.base import SafeErrors
+from devaudit.domain.retrieval import build_query, rank_chunks
 from devaudit.domain.safety import Problem, canonical, conflict, digest, require
-from devaudit.domain.static import reconcile, sample_state
-from devaudit.domain.verdict import manifest
+from devaudit.domain.static import reconcile, requirements, sample_state
+from devaudit.domain.verdict import cap_verdict, manifest
 
 from . import comparison, web
 from .base import now, pick, uid
 from .execution import Execution, settle_attempts
 from .plans import export_state, missing_roles, plan_digest, view_case
-from .projects import profile_view
+from .projects import DEFAULT_RETRIEVAL, profile_view
 from .reports import advance, attempts, counts, event, finding_views, report_view
 from .schema import ACTIVE, FINAL, READ
 
@@ -166,6 +168,18 @@ class Service(Execution):
                     )
                 ],
             )
+        rcfg = c.get("retrieval_config") or (
+            DEFAULT_RETRIEVAL | {"retrieval_mode": "disabled"}
+        )
+        result.update(
+            retrieval_config={
+                "code_rag_enabled": bool(rcfg.get("code_rag_enabled", False)),
+                "graph_rag_enabled": bool(rcfg.get("graph_rag_enabled", False)),
+                "top_k": int(rcfg.get("top_k", 5)),
+                "retrieval_mode": rcfg.get("retrieval_mode", "disabled"),
+            },
+            graph_ready=bool(tx.rows("batch_graphs", batch_id=bid)),
+        )
         result.update(export_state(tx, b))
         if b["status"] in {"WAITING_HUMAN", "DYNAMIC_TESTING"}:
             rows = tx.rows("test_cases", batch_id=bid, selected=True)
@@ -208,6 +222,8 @@ class Service(Execution):
                 )
             if op == 22:
                 return self.detail(tx, resource)
+            if op == 31:
+                return self.graph(tx, resource, query)
             b = self.batch(tx, resource)
             if op == 16:
                 return self.preview(b, query)
@@ -281,21 +297,46 @@ class Service(Execution):
         return result
 
     def create_batch(self, tx, pid, bid, c, probes, model, facts, extras=None):
-        snapshot = dict(
-            **c,
+        raw_rcfg = c.get("retrieval_config") or DEFAULT_RETRIEVAL
+        emb_id = (c.get("routing") or {}).get("effective", {}).get("embedding")
+        emb_model = (c.get("models") or {}).get(emb_id) if emb_id else None
+        if not raw_rcfg.get("code_rag_enabled"):
+            retrieval_mode = "disabled"
+        elif emb_model and emb_model["provider_mode"] == "byom_api":
+            retrieval_mode = (
+                "hybrid_local"
+                if emb_model["declared_strict_local"]
+                else "hybrid_consented"
+            )
+        else:
+            retrieval_mode = "lexical_ast"
+        frozen_rcfg = {
+            "code_rag_enabled": bool(raw_rcfg.get("code_rag_enabled", False)),
+            "graph_rag_enabled": bool(raw_rcfg.get("graph_rag_enabled", False)),
+            "top_k": int(raw_rcfg.get("top_k", 5)),
+            "retrieval_mode": retrieval_mode,
+            "chunker_version": "ast-v1",
+            "graph_schema_version": "graph-v1",
+            "embedding_profile_id": emb_id,
+            "embedding_model": emb_model.get("model_name") if emb_model else None,
+        }
+        snapshot = c | dict(
+            retrieval_config=frozen_rcfg,
             target_base_url=c["base_url"],
             hashes=facts["hashes"],
             probes=probes,
             model=model,
         )
+        m2_active = frozen_rcfg["code_rag_enabled"] or frozen_rcfg["graph_rag_enabled"]
         experiment = EXPERIMENT | {
-            "workflow_version": "v0.3-M1b-frozen",
+            "workflow_version": "v0.3-M2-frozen" if m2_active else "v0.3-M1b-frozen",
             "routing": c["routing"],
             "node_models": {
                 n: pick(c["models"][m], "id provider_mode model_name fingerprint")
                 for n, m in c["routing"]["effective"].items()
                 if m
             },
+            "retrieval_config": frozen_rcfg,
             "model_provider": c["ai_provider_mode"],
             "model_name": model.get("model_name"),
             "prompt_version": "s2.1" if model else None,
@@ -347,29 +388,246 @@ class Service(Execution):
         conflict(facts["hashes"] == c["hashes"])
         findings, plan, index = reconcile(facts, c)
         conflict(self.input_source(c).read(c, c["probes"])["hashes"] == c["hashes"])
+
+        rcfg = c.get("retrieval_config") or {}
+        rag_enabled = bool(rcfg.get("code_rag_enabled"))
+        graph_enabled = bool(rcfg.get("graph_rag_enabled"))
+        top_k = int(rcfg.get("top_k") or 5)
+        chunks = []
+        chunk_truncated = 0
+        retrieval_hits = {}
+        rag_warnings = []
+        rag_ms = 0
+        graph_ms = 0
+
+        if (rag_enabled or (graph_enabled and c.get("source_dir"))) and self.chunker:
+            rag_start = monotonic()
+            extracted, chunk_truncated, _ = self.chunker.extract(
+                facts["files"], facts["routes"], self.cleaner, max_chunks=2000
+            )
+            for ch in extracted:
+                ch["id"] = (
+                    "chk_"
+                    + digest(
+                        [bid, ch["file_path"], ch["symbol_name"], ch["start_line"]]
+                    )[:20]
+                )
+            chunks = extracted
+            if rag_enabled:
+                req_map = requirements(facts["requirements"])
+                query_vecs = {}
+                active_match_mode = "lexical_ast"
+                if rcfg.get("retrieval_mode") == "hybrid_local":
+                    emb_id = (c.get("routing") or {}).get("effective", {}).get("embedding")
+                    emb_model = (c.get("models") or {}).get(emb_id) if emb_id else None
+                    if emb_model and emb_model["declared_strict_local"]:
+                        try:
+                            emb_key = self.ai_key(emb_model)
+                            cur_reqs = [
+                                (rid, items[0])
+                                for rid, items in sorted(req_map.items())
+                                if items and items[0].get("scope") == "current"
+                            ]
+                            texts = [
+                                self.cleaner.clean(
+                                    f"{ch['file_path']} {ch['symbol_name']} {ch['summary_text']}"
+                                )
+                                for ch in chunks
+                            ] + [
+                                self.cleaner.clean(
+                                    f"{rid} {req['operation']} {req['role']} {req['summary']}"
+                                )
+                                for rid, req in cur_reqs
+                            ]
+                            if texts:
+                                env = self.transport.embedding_envelope(
+                                    emb_model, c["strict_offline"], texts
+                                )
+                                vecs = asyncio.run(
+                                    self.transport.embed(
+                                        emb_model, c["strict_offline"], env, emb_key
+                                    )
+                                )
+                                if len(vecs) == len(texts):
+                                    for ch, vec in zip(chunks, vecs[: len(chunks)]):
+                                        ch["embedding_json"] = vec
+                                    for (rid, _), vec in zip(cur_reqs, vecs[len(chunks) :]):
+                                        query_vecs[rid] = vec
+                                    active_match_mode = "hybrid_local"
+                                else:
+                                    rag_warnings.append("本机向量维度异常，已自动降级为纯本地词法检索")
+                        except Exception:
+                            rag_warnings.append("本机 embedding 调用失败，已自动降级为纯本地词法检索")
+
+                for rid, items in sorted(req_map.items()):
+                    if not items or items[0].get("scope") != "current":
+                        continue
+                    merged = {}
+                    for req in items:
+                        hits = rank_chunks(
+                            build_query(rid, req),
+                            chunks,
+                            top_k=top_k,
+                            query_embedding=query_vecs.get(rid),
+                            match_mode=active_match_mode,
+                        )
+                        for h in hits:
+                            prev = merged.get(h["chunk_id"])
+                            if not prev or h["score"] > prev["score"]:
+                                merged[h["chunk_id"]] = h
+                    ordered_hits = sorted(
+                        merged.values(),
+                        key=lambda x: (-x["score"], x["file_path"], x["start_line"], x["chunk_id"]),
+                    )[:top_k]
+                    retrieval_hits[rid] = ordered_hits
+                    has_det_route = any(
+                        req["operation"] in (facts["routes"].get("operations") or {})
+                        for req in items
+                    )
+                    if not ordered_hits and not has_det_route:
+                        findings.append(
+                            dict(
+                                checkpoint_id=f"{rid}:code_rag:empty",
+                                req_id=rid,
+                                title="未检索到高置信代码片段",
+                                category="unverified",
+                                severity="Info",
+                                is_blocking=False,
+                                verdict=cap_verdict("insufficient_evidence", "code_rag"),
+                                evidence_source="code_rag",
+                                evidence_scope="Code RAG 召回为空，仅作人工排查提示，不判缺陷",
+                                location_ref=None,
+                                path_valid=False,
+                                symbol_aligned=None,
+                                evidence_support="unverified_semantic",
+                                evidence_verified=False,
+                                evidence_payload_json={
+                                    "check": "code_rag",
+                                    "operation": items[0]["operation"],
+                                    "retrieved_chunks": [],
+                                },
+                                next_action="未检索到高置信代码片段，请人工核实或补充动态测试",
+                            )
+                        )
+                for f in findings:
+                    rid = f.get("req_id")
+                    if rid and retrieval_hits.get(rid):
+                        f["evidence_payload_json"] = dict(
+                            f["evidence_payload_json"],
+                            retrieved_chunks=retrieval_hits[rid],
+                        )
+                rag_ms = int((monotonic() - rag_start) * 1000)
+
         timings = TIMES | {"static_ms": int((monotonic() - start) * 1000)}
+        if rag_enabled:
+            timings["rag_ms"] = rag_ms
+
         with self.store.transaction(True) as tx:
             b = self.batch(tx, bid)
             if b["cancel_requested"] or b["status"] != "STATIC_SCANNING":
                 return
+            stamp = now()
             for f in findings:
-                tx.insert("findings", id=uid(), batch_id=bid, created_at=now(), **f)
+                tx.insert("findings", id=uid(), batch_id=bid, created_at=stamp, **f)
+            if rag_enabled and chunks:
+                for ch in chunks:
+                    tx.insert(
+                        "code_chunks",
+                        id=ch["id"],
+                        batch_id=bid,
+                        file_path=ch["file_path"],
+                        symbol_name=ch["symbol_name"],
+                        chunk_kind=ch["chunk_kind"],
+                        start_line=ch["start_line"],
+                        end_line=ch["end_line"],
+                        chunk_digest=ch["chunk_digest"],
+                        summary_text=ch["summary_text"],
+                        tokens_json=ch["tokens"],
+                        calls_json=ch["calls"],
+                        embedding_json=ch.get("embedding_json"),
+                        created_at=stamp,
+                    )
+            if chunk_truncated:
+                event(
+                    tx,
+                    b,
+                    "warning",
+                    f"AST 分块超出上限 2000，已按优先级截断 {chunk_truncated} 块",
+                )
+            for w in rag_warnings:
+                event(tx, b, "warning", w)
+
+            scan_index = index | {"plan": plan}
+            if rag_enabled:
+                scan_index["retrieval_hits"] = retrieval_hits
+            if chunks:
+                scan_index["chunks_meta"] = [
+                    pick(
+                        ch,
+                        "id file_path symbol_name chunk_kind start_line end_line summary_text calls route_method route_path is_middleware middleware_paths is_auth_guard",
+                    )
+                    for ch in chunks
+                ]
+
+            if graph_enabled:
+                g_start = monotonic()
+                b["scan_index_json"] = scan_index
+                auth_chains = self.save_graph(
+                    tx,
+                    b,
+                    facts,
+                    chunks=chunks,
+                    retrieval_hits=retrieval_hits,
+                    is_dynamic=False,
+                )
+                scan_index["auth_chains"] = auth_chains
+                graph_ms = int((monotonic() - g_start) * 1000)
+                timings["graph_ms"] = graph_ms
+
             fields = {
-                "scan_index_json": index | {"plan": plan},
+                "scan_index_json": scan_index,
                 "stage_timings_json": timings,
             }
             b.update(fields)
-            if c.get("models", c["ai_provider_mode"] != "disabled"):
-                fields.update(self.preview_fields(c, facts, bid))
-                stage = (
-                    "AI_ANALYZING"
-                    if all(
-                        m["declared_strict_local"]
-                        for m in c.get("models", {"legacy": c["model"]}).values()
+
+            routing = c.get("routing")
+            pending_nodes = (
+                [
+                    n
+                    for n in routing["active_nodes"]
+                    if not (
+                        n == "embedding"
+                        and c["models"][routing["effective"]["embedding"]][
+                            "declared_strict_local"
+                        ]
                     )
-                    else "WAITING_PRIVACY"
+                ]
+                if routing
+                else (["alignment"] if c["ai_provider_mode"] != "disabled" else [])
+            )
+            if pending_nodes:
+                preview_data = self.preview_fields(
+                    c, facts, bid, chunks=chunks, retrieval_hits=retrieval_hits
                 )
-                advance(tx, b, stage, **fields)
+                if preview_data["preview_json"]["payload"]:
+                    fields.update(preview_data)
+                    used_models = (
+                        [
+                            c["models"][routing["effective"][n]]
+                            for n in pending_nodes
+                            if routing["effective"].get(n)
+                        ]
+                        if routing
+                        else [c["model"]]
+                    )
+                    stage = (
+                        "AI_ANALYZING"
+                        if all(m["declared_strict_local"] for m in used_models)
+                        else "WAITING_PRIVACY"
+                    )
+                    advance(tx, b, stage, **fields)
+                else:
+                    self.plan_or_report(tx, b, **fields)
             else:
                 self.plan_or_report(tx, b, **fields)
         self.drive(bid)
@@ -387,6 +645,20 @@ class Service(Execution):
                 plan_digest=record_plan(tx, b, b["scan_index_json"]["plan"]),
                 **fields,
             )
+        if (
+            (b["input_snapshot_json"].get("retrieval_config") or {}).get(
+                "graph_rag_enabled"
+            )
+            and b.get("scan_index_json")
+        ):
+            try:
+                facts = self.input_source(b["input_snapshot_json"]).read(
+                    b["input_snapshot_json"], b["input_snapshot_json"].get("probes", {})
+                )
+                chunks_meta = (b["scan_index_json"] or {}).get("chunks_meta")
+                self.save_graph(tx, b, facts, chunks=chunks_meta, is_dynamic=False)
+            except Exception:
+                pass
 
     def cursor(self, bid):
         with self.store.transaction() as tx:

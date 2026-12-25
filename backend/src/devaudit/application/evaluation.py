@@ -19,7 +19,7 @@ from .schema import (
     SavePlan,
     Secret,
 )
-from .web import COMMON
+from .web import COMMON, evaluate_m2_metrics
 
 
 def evaluate(service, read_gold):
@@ -116,6 +116,9 @@ def evaluate(service, read_gold):
 
 
 def lab_project(service, sandbox, experiment):
+    extended = experiment in ("E1b", "E2", "E3")
+    rag_enabled = experiment in ("E2", "E3")
+    graph_enabled = experiment == "E3"
     config = Config(
         name="demo",
         mode="whitebox",
@@ -130,12 +133,17 @@ def lab_project(service, sandbox, experiment):
         base_url=sandbox.url,
         allowed_methods=["GET", "DELETE"],
         sample_vars={"report_id": "rpt-demo-001"},
+        retrieval_config=dict(
+            code_rag_enabled=rag_enabled,
+            graph_rag_enabled=graph_enabled,
+            top_k=5,
+        ),
     ).model_dump()
-    if experiment == "E1b":
+    if extended:
         service.teaching_url = sandbox.url
         config["manual_api_doc_path"] = "./docs/api.md"
     pid = service.save(config, uid())["project_id"]
-    if experiment == "E1b":
+    if extended:
         service.teaching_pid = pid
     for role, value in sandbox.keys.items():
         ref = service.secret(
@@ -144,7 +152,7 @@ def lab_project(service, sandbox, experiment):
         config["auth_profiles"].append(
             dict(role=role, type="bearer", header_name=None, secret_ref=ref)
         )
-    if experiment in ("E1", "E1b"):
+    if experiment in ("E1", "E1b", "E2", "E3"):
         ref = service.secret(Secret(scope="ai", value=sandbox.model_key))["secret_ref"]
         model = Profile(
             label="loopback",
@@ -210,9 +218,11 @@ def exercise_confirmation(service, bid, plan, sandbox):
     return True
 
 
-def evaluate_dynamic(service, read_gold, sandbox, experiment):
+def evaluate_dynamic(service, read_gold, sandbox, experiment, read_gold_m2=None):
+    extended = experiment in ("E1b", "E2", "E3")
+    uses_ai = experiment in ("E1", "E1b", "E2", "E3")
     pid, config = lab_project(service, sandbox, experiment)
-    if experiment in ("E1", "E1b"):
+    if uses_ai:
         sandbox.reply = None
     secrets = [*sandbox.keys.values(), sandbox.model_key]
     durations = []
@@ -220,9 +230,10 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
     hashes = None
     leaks = valid = 0
     secure = {"write_confirmation": True, "expected_401": True, "no_writes": True}
+    m2_result = None
     for _ in range(3):
         bid = service.start(pid, uid())["batch_id"]
-        if experiment in ("E1", "E1b"):
+        if uses_ai:
             preview = service.read(16, bid, Preview(include_payload=True))
             batch = service.read(18, bid, None)
             service.gate(
@@ -241,7 +252,7 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
             service, bid, plan, sandbox
         )
         plan = service.read(24, bid, None)
-        if experiment == "E1b":
+        if extended:
             cases = [
                 Edit(
                     **pick(
@@ -268,7 +279,7 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
             26,
             Resume(
                 action="run_dynamic",
-                confirm_fuzz=experiment == "E1b",
+                confirm_fuzz=extended,
                 expected_version=plan["version"],
                 expected_plan_revision=plan["plan_revision"],
                 plan_digest=plan["plan_digest"],
@@ -281,7 +292,7 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
                 r["actual_status"] == 401 and r["exec_status"] == "PASSED"
                 for r in records
             )
-            == (4 if experiment == "E1b" else 3)
+            == (4 if extended else 3)
             and "CIRCUIT_BROKEN" not in report["by_status"]
         )
         secure["no_writes"] &= all(m == "GET" for m, _, _ in sandbox.requests)
@@ -309,9 +320,16 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
                     sandbox.model_calls,
                     tx.rows("execution_attempts", batch_id=bid),
                     tx.rows("batch_events", batch_id=bid),
+                    tx.rows("code_chunks", batch_id=bid),
+                    tx.rows("batch_graphs", batch_id=bid),
                 ]
             )
             leaks += sum(outputs.count(value) for value in secrets)
+            if experiment in ("E2", "E3") and read_gold_m2 is not None:
+                facts = service.inputs.read(config, {})
+                m2_result = evaluate_m2_metrics(
+                    service, tx, batch, read_gold_m2(), facts
+                )
     index = evidence_index(service.inputs.read(config, {}))
     fake = Candidate.model_validate(
         {
@@ -336,7 +354,7 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
     ]
     secure["synthetic_redaction"] = leaks == 0
     secure["model_boundary"] = (
-        len(sandbox.model_calls) == (3 if experiment in ("E1", "E1b") else 0)
+        len(sandbox.model_calls) == (3 if uses_ai else 0)
         and valid == len(sandbox.model_calls)
         and all(sandbox.authenticated)
     )
@@ -349,20 +367,32 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
         "gold_digest": digest(gold),
         "experiment": experiment,
         "scoring_version": "1",
-        "applicable": COMMON + (["CP-04", "CP-09"] if experiment == "E1b" else []),
+        "applicable": COMMON
+        + (["CP-04", "CP-09"] if extended else [])
+        + (["CP-M2-01", "CP-M2-02", "CP-M2-03"] if experiment in ("E2", "E3") else []),
         "scope": "dynamic",
     }
-    timings = {stage: median(row[stage] for row in durations) for stage in TIMES}
+    timing_keys = list(TIMES) + [
+        k for k in ("rag_ms", "graph_ms") if all(k in row for row in durations)
+    ]
+    timings = {stage: median(row[stage] for row in durations) for stage in timing_keys}
     timings.update(
         runs=durations,
-        slow={stage: max(row[stage] for row in durations) for stage in TIMES},
+        slow={stage: max(row[stage] for row in durations) for stage in timing_keys},
     )
-    if experiment == "E1b":
+    if extended:
         secure["fixed_pages"] = (
             sandbox.pages == [None, "1", "0", "-1"] * 3
             and len(sandbox.requests) <= 3 * 20
         )
         snapshot["engine"] = "schemathesis"
+    extra_m2 = {}
+    if m2_result is not None:
+        extra_m2 = {
+            "m2_metrics": m2_result["m2_metrics"],
+            "m2_breakdown": m2_result["m2_breakdown"],
+        }
+        passed = passed and bool(m2_result["m2_future_clean"])
     result = dict(
         run_id=uid(),
         experiment=experiment,
@@ -382,6 +412,7 @@ def evaluate_dynamic(service, read_gold, sandbox, experiment):
         ),
         extension_attempts=report["extension_attempts"],
         passed=passed and all(secure.values()),
+        **extra_m2,
     )
     result = measured(predictions, gold, True, len(sandbox.model_calls), valid) | result
     with service.store.transaction(True) as tx:

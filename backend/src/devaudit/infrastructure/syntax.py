@@ -3,8 +3,23 @@
 import ast
 import re
 
+from devaudit.domain.retrieval import tokenize
+from devaudit.domain.safety import digest
+
 METHODS = {"get", "post", "put", "delete", "patch", "options", "head"}
 FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
+CHUNK_PRIORITY = {
+    "route_handler": 0,
+    "dependency": 1,
+    "middleware": 2,
+    "service_fn": 3,
+    "helper_fn": 4,
+    "schema_class": 5,
+}
+AUTH_NAME_RE = re.compile(
+    r"admin|role|scope|auth|guard|policy|permission|logged_in|require_|enforce_",
+    re.IGNORECASE,
+)
 
 
 def dotted(node):
@@ -281,3 +296,296 @@ def parse_routes(files):
                 "ambiguous": False,
             }
     return {"operations": routes, "middleware": middleware, "uncertain": uncertain}
+
+
+def _extract_middleware_paths(node):
+    """Extract static route path literals guarded by a middleware function."""
+    paths = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Compare):
+            left_text = ast.unparse(sub.left) if hasattr(ast, "unparse") else ""
+            if "path" in left_text.lower():
+                for comp in sub.comparators:
+                    for item in ast.walk(comp):
+                        if (
+                            isinstance(item, ast.Constant)
+                            and isinstance(item.value, str)
+                            and item.value.startswith("/")
+                            and len(item.value) > 1
+                            and item.value not in paths
+                        ):
+                            paths.append(item.value)
+        elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+            if sub.func.attr in ("startswith", "match", "fullmatch"):
+                target_text = dotted(sub.func.value).lower()
+                if "path" in target_text and sub.args:
+                    val = literal(sub.args[0])
+                    if val and val.startswith("/") and len(val) > 1 and val not in paths:
+                        paths.append(val)
+    return paths
+
+
+def _looks_like_auth_guard(node, calls):
+    if AUTH_NAME_RE.search(node.name):
+        return True
+    if any(AUTH_NAME_RE.search(c) for c in calls):
+        return True
+    has_deny_status = False
+    has_role_ref = False
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant):
+            if sub.value in (401, 403):
+                has_deny_status = True
+            elif isinstance(sub.value, str) and AUTH_NAME_RE.search(sub.value):
+                has_role_ref = True
+        elif isinstance(sub, ast.Name) and AUTH_NAME_RE.search(sub.id):
+            has_role_ref = True
+    return has_deny_status and has_role_ref
+
+
+def extract_chunks(files, routes, cleaner, max_chunks=2000):
+    """Read-only AST semantic chunking. Never imports or executes target source code."""
+    parsed = {}
+    aliases = {}
+    filtered = 0
+    for path, source in sorted(files.items()):
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError, RecursionError):
+            filtered += 1
+            continue
+        parsed[path] = (tree, source.splitlines())
+        file_mod = path.removesuffix(".py").replace("/", ".")
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom):
+                prefix = file_mod.split(".")[: -node.level] if node.level else []
+                module = ".".join(filter(None, [*prefix, node.module]))
+                for alias in node.names:
+                    aliases[(file_mod, alias.asname or alias.name)] = (
+                        f"{module}.{alias.name}" if module else alias.name
+                    )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    aliases[(file_mod, alias.asname or alias.name)] = alias.name
+
+    def resolve_name(file_mod, raw_name):
+        if not raw_name:
+            return ""
+        head, _, tail = raw_name.partition(".")
+        base = aliases.get((file_mod, head), f"{file_mod}.{head}")
+        return f"{base}.{tail}" if tail else base
+
+    route_lookup = {}
+    for op_name, meta in (routes.get("operations") or {}).items():
+        method, _, rpath = op_name.partition(" ")
+        route_lookup[(meta["file"], meta["symbol"], meta["start"])] = (
+            method,
+            rpath,
+            meta,
+        )
+
+    dep_symbols = set()
+    mw_symbols = set()
+    called_symbols = set()
+    func_deps = {}
+
+    for path, (tree, _) in parsed.items():
+        file_mod = path.removesuffix(".py").replace("/", ".")
+        for node in tree.body:
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                call = node.value
+                if dotted(call.func).endswith("add_middleware") and call.args:
+                    mw_symbols.add(resolve_name(file_mod, dotted(call.args[0])))
+                for d in dependencies([call]):
+                    dep_symbols.add(resolve_name(file_mod, d))
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(
+                node.value, ast.Call
+            ):
+                for d in dependencies([node.value]):
+                    dep_symbols.add(resolve_name(file_mod, d))
+            elif isinstance(node, FUNCTION):
+                qname = f"{file_mod}.{node.name}"
+                dlist = [
+                    resolve_name(file_mod, d)
+                    for d in dependencies([node.args, *node.decorator_list])
+                    if d
+                ]
+                func_deps[qname] = dlist
+                dep_symbols.update(dlist)
+                for dec in node.decorator_list:
+                    if isinstance(dec, ast.Call) and dotted(dec.func).endswith(
+                        "middleware"
+                    ):
+                        mw_symbols.add(qname)
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call):
+                        cname = dotted(sub.func)
+                        if cname and cname.split(".")[-1] not in ("Depends", "Security"):
+                            called_symbols.add(resolve_name(file_mod, cname))
+
+    # Propagate transitive dependencies
+    todo = list(dep_symbols)
+    while todo:
+        sym = todo.pop()
+        for child in func_deps.get(sym, []):
+            if child not in dep_symbols:
+                dep_symbols.add(child)
+                todo.append(child)
+
+    raw_chunks = []
+    seen_keys = set()
+
+    def make_summary(lines, start_line, end_line, fallback_sig):
+        nonlocal filtered
+        raw_text = "\n".join(lines[start_line - 1 : end_line])[:1200]
+        cleaned = cleaner.clean(raw_text) if cleaner else raw_text
+        if cleaned != raw_text:
+            filtered += 1
+        if not isinstance(cleaned, str) or cleaned == "***" or not cleaned.strip():
+            sig = cleaner.clean(fallback_sig) if cleaner else fallback_sig
+            return sig if isinstance(sig, str) and sig != "***" else fallback_sig.split("(")[0]
+        return cleaned
+
+    for path, (tree, lines) in parsed.items():
+        file_mod = path.removesuffix(".py").replace("/", ".")
+        for node in tree.body:
+            if isinstance(node, FUNCTION):
+                qname = f"{file_mod}.{node.name}"
+                route_info = route_lookup.get((path, node.name, node.lineno))
+                dec_lines = [d.lineno for d in node.decorator_list if hasattr(d, "lineno")]
+                start_line = min(dec_lines) if dec_lines else node.lineno
+                end_line = max(start_line, getattr(node, "end_lineno", node.lineno) or node.lineno)
+
+                calls = []
+                for d in dependencies([node.args, *node.decorator_list]):
+                    if d:
+                        rd = resolve_name(file_mod, d)
+                        if rd not in calls:
+                            calls.append(rd)
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call):
+                        cname = dotted(sub.func)
+                        if cname and cname.split(".")[-1] not in ("Depends", "Security"):
+                            rc = resolve_name(file_mod, cname)
+                            if rc not in calls:
+                                calls.append(rc)
+
+                is_mw = qname in mw_symbols or any(
+                    isinstance(dec, ast.Call) and dotted(dec.func).endswith("middleware")
+                    for dec in node.decorator_list
+                )
+                if route_info:
+                    kind = "route_handler"
+                elif is_mw:
+                    kind = "middleware"
+                elif qname in dep_symbols:
+                    kind = "dependency"
+                elif "service" in path.lower() or qname in called_symbols:
+                    kind = "service_fn"
+                else:
+                    kind = "helper_fn"
+
+                summary_text = make_summary(
+                    lines, start_line, end_line, f"def {node.name}(...):"
+                )
+                mw_paths = _extract_middleware_paths(node) if is_mw else []
+                is_guard = _looks_like_auth_guard(node, calls)
+                r_method = route_info[0] if route_info else ""
+                r_path = route_info[1] if route_info else ""
+                ckey = (path, qname, start_line)
+                if ckey in seen_keys:
+                    continue
+                seen_keys.add(ckey)
+                cdigest = digest(
+                    {
+                        "file_path": path,
+                        "symbol_name": qname,
+                        "start_line": start_line,
+                        "end_line": end_line,
+                        "summary_text": summary_text,
+                    }
+                )
+                toks = tokenize(
+                    " ".join([path, qname, r_method, r_path, summary_text, *calls])
+                )
+                raw_chunks.append(
+                    {
+                        "file_path": path,
+                        "symbol_name": qname,
+                        "chunk_kind": kind,
+                        "start_line": start_line,
+                        "end_line": end_line,
+                        "chunk_digest": cdigest,
+                        "summary_text": summary_text,
+                        "tokens": toks,
+                        "calls": calls,
+                        "route_method": r_method,
+                        "route_path": r_path,
+                        "is_middleware": is_mw,
+                        "middleware_paths": mw_paths,
+                        "is_auth_guard": is_guard,
+                    }
+                )
+            elif isinstance(node, ast.ClassDef):
+                qname = f"{file_mod}.{node.name}"
+                base_names = {dotted(b).split(".")[-1] for b in node.bases}
+                is_schema = "BaseModel" in base_names or any(
+                    dotted(d).split(".")[-1] == "dataclass" for d in node.decorator_list
+                )
+                is_mw = qname in mw_symbols
+                if not is_schema and not is_mw:
+                    continue
+                start_line = node.lineno
+                end_line = max(start_line, getattr(node, "end_lineno", node.lineno) or node.lineno)
+                ckey = (path, qname, start_line)
+                if ckey in seen_keys:
+                    continue
+                seen_keys.add(ckey)
+                summary_text = make_summary(
+                    lines, start_line, end_line, f"class {node.name}:"
+                )
+                cdigest = digest(
+                    {
+                        "file_path": path,
+                        "symbol_name": qname,
+                        "start_line": start_line,
+                        "end_line": end_line,
+                        "summary_text": summary_text,
+                    }
+                )
+                kind = "middleware" if is_mw else "schema_class"
+                toks = tokenize(" ".join([path, qname, summary_text]))
+                raw_chunks.append(
+                    {
+                        "file_path": path,
+                        "symbol_name": qname,
+                        "chunk_kind": kind,
+                        "start_line": start_line,
+                        "end_line": end_line,
+                        "chunk_digest": cdigest,
+                        "summary_text": summary_text,
+                        "tokens": toks,
+                        "calls": [],
+                        "route_method": "",
+                        "route_path": "",
+                        "is_middleware": is_mw,
+                        "middleware_paths": [],
+                        "is_auth_guard": False,
+                    }
+                )
+
+    raw_chunks.sort(
+        key=lambda c: (
+            CHUNK_PRIORITY.get(c["chunk_kind"], 99),
+            c["file_path"],
+            c["start_line"],
+            c["symbol_name"],
+        )
+    )
+    truncated = max(0, len(raw_chunks) - max_chunks)
+    return raw_chunks[:max_chunks], truncated, filtered
+
+
+class ASTChunker:
+    def extract(self, files, routes, cleaner, max_chunks=2000):
+        return extract_chunks(files, routes, cleaner, max_chunks=max_chunks)

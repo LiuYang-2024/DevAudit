@@ -46,3 +46,4 @@ forbidden_modules =
     logging
     langgraph
     uvicorn
+    networkx

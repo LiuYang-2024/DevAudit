@@ -1,12 +1,13 @@
 from collections import Counter, defaultdict
 
 from devaudit.domain.evidence import primary_attempt, runtime_fields
+from devaudit.domain.graph_rules import empty_stats
 from devaudit.domain.safety import conflict, require
 from devaudit.domain.verdict import MATCH, VERDICTS, delivery
 
 from . import comparison
 from .base import now, pick, uid
-from .projects import Projects
+from .projects import DEFAULT_RETRIEVAL, Projects
 from .purge import trim_report
 
 
@@ -172,6 +173,123 @@ def report_view(tx, report):
 
 
 class Reports(Projects):
+    def save_graph(
+        self,
+        tx,
+        b,
+        facts,
+        *,
+        chunks=None,
+        retrieval_hits=None,
+        is_dynamic=False,
+    ):
+        c = b["input_snapshot_json"]
+        rcfg = c.get("retrieval_config") or {}
+        if not rcfg.get("graph_rag_enabled") or not self.graph_engine:
+            return {}
+        bid = b["id"]
+        if chunks is None:
+            chunks = [
+                dict(
+                    ch,
+                    tokens=ch.get("tokens_json") or [],
+                    calls=ch.get("calls_json") or [],
+                )
+                for ch in tx.rows("code_chunks", batch_id=bid)
+            ]
+        if retrieval_hits is None:
+            retrieval_hits = (b.get("scan_index_json") or {}).get("retrieval_hits") or {}
+        findings = tx.rows("findings", batch_id=bid)
+        cases = tx.rows("test_cases", batch_id=bid)
+        records = attempts(tx, bid)
+        built = self.graph_engine.build(
+            facts,
+            c,
+            chunks=chunks,
+            retrieval_hits=retrieval_hits,
+            test_cases=cases,
+            attempts=records,
+            findings=findings,
+            is_dynamic=is_dynamic,
+            cleaner=self.cleaner,
+        )
+        stamp = now()
+        existing = tx.rows("batch_graphs", batch_id=bid)
+        row_data = dict(
+            graph_schema_version=rcfg.get("graph_schema_version", "graph-v1"),
+            graph_json=built["graph_json"],
+            broken_links_json=built["broken_links_json"],
+            stats_json=built["stats_json"],
+            purged=False,
+            updated_at=stamp,
+        )
+        if existing:
+            tx.update("batch_graphs", {"batch_id": bid}, **row_data)
+        else:
+            tx.insert("batch_graphs", batch_id=bid, **row_data)
+        for f in findings:
+            payload = dict(f["evidence_payload_json"] or {})
+            node_id = f"fnd:{f['id']}"
+            if payload.get("graph_node_id") != node_id:
+                payload["graph_node_id"] = node_id
+                tx.update(
+                    "findings", {"id": f["id"]}, evidence_payload_json=payload
+                )
+        return built.get("auth_chains") or {}
+
+    def graph(self, tx, bid, query):
+        b = self.batch(tx, bid)
+        conflict(b["status"] not in {"DRAFT", "READY"})
+        c = b["input_snapshot_json"]
+        rcfg = c.get("retrieval_config") or (
+            DEFAULT_RETRIEVAL | {"retrieval_mode": "disabled"}
+        )
+        rcfg_view = {
+            "code_rag_enabled": bool(rcfg.get("code_rag_enabled", False)),
+            "graph_rag_enabled": bool(rcfg.get("graph_rag_enabled", False)),
+            "top_k": int(rcfg.get("top_k", 5)),
+            "retrieval_mode": rcfg.get("retrieval_mode", "disabled"),
+        }
+        rows = tx.rows("batch_graphs", batch_id=bid)
+        if not rows:
+            if not rcfg_view["graph_rag_enabled"]:
+                reason = "本批次未启用轻量图谱"
+            elif b["status"] == "STATIC_SCANNING":
+                reason = "静态扫描进行中，图谱尚未就绪"
+            else:
+                reason = "批次在图谱生成前已终止，无可用图谱快照"
+            return {
+                "batch_id": bid,
+                "graph_ready": False,
+                "purged": False,
+                "reason": reason,
+                "retrieval_config": rcfg_view,
+                "nodes": [],
+                "edges": [],
+                "broken_links": [],
+                "stats": empty_stats(),
+            }
+        row = rows[0]
+        filtered = self.graph_engine.filter_snapshot(
+            row["graph_json"],
+            row["broken_links_json"],
+            row["stats_json"],
+            kind=query.kind if query else None,
+            only_broken=bool(query.only_broken) if query else False,
+            req_id=query.req_id if query else None,
+        )
+        return {
+            "batch_id": bid,
+            "graph_ready": True,
+            "purged": bool(row["purged"]),
+            "reason": None,
+            "retrieval_config": rcfg_view,
+            "nodes": filtered["nodes"],
+            "edges": filtered["edges"],
+            "broken_links": filtered["broken_links"],
+            "stats": filtered["stats"],
+        }
+
     def detail(self, tx, fid):
         f, b = self.finding(tx, fid)
         payload = f["evidence_payload_json"]
@@ -189,6 +307,12 @@ class Reports(Projects):
                 "response": primary["sanitized_response_json"],
                 "assertions": primary["assertion_details_json"],
             }
+        graph_node_id = payload.get("graph_node_id")
+        if graph_node_id is None and tx.rows("batch_graphs", batch_id=b["id"]):
+            graph_node_id = f"fnd:{fid}"
+        retrieved = payload.get("retrieved_chunks") or []
+        if payload.get("purged") and retrieved:
+            retrieved = [dict(ch, summary=None, purged=True) for ch in retrieved]
         detail = (
             finding_view(f)
             | pick(payload, "requirement diff code_location locations")
@@ -197,6 +321,8 @@ class Reports(Projects):
                 "attempts_summary": list(map(summary, linked)),
                 "reviews": reviews(tx, fid),
                 "attempt_id": payload.get("attempt_id"),
+                "retrieved_chunks": retrieved,
+                "graph_node_id": graph_node_id,
             }
         )
         return links.project(
@@ -309,6 +435,27 @@ class Reports(Projects):
             delivery_reason_json=reasons,
             finished_at=b["finished_at"] or now(),
         )
+        if (
+            (b["input_snapshot_json"].get("retrieval_config") or {}).get(
+                "graph_rag_enabled"
+            )
+            and not (b["runtime_json"] or {}).get("purge_state")
+            and b.get("scan_index_json")
+        ):
+            try:
+                facts = self.input_source(b["input_snapshot_json"]).read(
+                    b["input_snapshot_json"], b["input_snapshot_json"].get("probes", {})
+                )
+                chunks_meta = (b["scan_index_json"] or {}).get("chunks_meta")
+                self.save_graph(
+                    tx,
+                    b,
+                    facts,
+                    chunks=chunks_meta,
+                    is_dynamic=dynamic,
+                )
+            except Exception:
+                pass
         return pick(report, "report_revision delivery_recommendation")
 
     def review(self, fid, key, request):

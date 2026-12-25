@@ -6,9 +6,11 @@ from .api.http import create_api
 from .application.batches import Service
 from .domain.safety import Sanitizer, digest
 from .infrastructure.db import Store, migrate
+from .infrastructure.graph import NetworkXGraphEngine
 from .infrastructure.lab import lab
 from .infrastructure.local import LocalInputs
 from .infrastructure.outbound import OpenAICompatAdapter
+from .infrastructure.syntax import ASTChunker
 from .infrastructure.vault import Vault
 from .infrastructure.workflow import Workflow
 
@@ -32,6 +34,8 @@ def service_for(root, database, schedule, threshold=2, *, initialize=True):
         OpenAICompatAdapter(),
         Workflow(database.with_name(database.name + ".checkpoints.sqlite")),
         threshold,
+        chunker=ASTChunker(),
+        graph_engine=NetworkXGraphEngine(),
     )
 
     suite = Path(__file__).resolve().parents[3] / "fixtures" / "demo-report-app"

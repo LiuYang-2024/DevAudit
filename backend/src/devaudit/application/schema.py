@@ -72,6 +72,12 @@ class Policy(Input):
     blocking_category_overrides: dict[Category, bool] = {}
 
 
+class RetrievalConfig(Input):
+    code_rag_enabled: bool = False
+    graph_rag_enabled: bool = False
+    top_k: Annotated[int, Field(ge=1, le=20)] = 5
+
+
 class Sample(Input):
     method: Method
     path: Annotated[S, Field(pattern=r"^/")]
@@ -148,6 +154,7 @@ class Config(Input):
         "disabled", "byom_api", "local_cli_agent", "http_mcp_agent"
     ] = "disabled"
     ai_profile_id: ID | None = None
+    retrieval_config: RetrievalConfig = RetrievalConfig()
 
     @model_validator(mode="after")
     def valid(self):
@@ -155,6 +162,13 @@ class Config(Input):
         require(self.mode != "whitebox" or self.source_dir)
         require(self.mode != "blackbox" or not self.source_dir)
         require(self.source_dir or self.openapi_ref)
+        if self.retrieval_config.code_rag_enabled:
+            require(
+                self.mode != "blackbox" and bool(self.source_dir),
+                "PROJECT_POLICY_VIOLATION",
+                400,
+                "黑盒或无源码目录不支持启用 Code RAG",
+            )
         if self.mode == "static_only":
             require(
                 not self.model_fields_set.intersection(
@@ -390,7 +404,23 @@ class Compare(Page):
     ) = None
 
 
-Experiment = Literal["E0-static", "E0", "E1", "E1b"]
+NodeKind = Literal[
+    "requirement",
+    "openapi_op",
+    "code_route",
+    "code_symbol",
+    "test_case",
+    "finding",
+]
+
+
+class GraphQuery(Input):
+    kind: NodeKind | None = None
+    only_broken: bool = False
+    req_id: S | None = None
+
+
+Experiment = Literal["E0-static", "E0", "E1", "E1b", "E2", "E3"]
 
 
 class Evaluation(Input):

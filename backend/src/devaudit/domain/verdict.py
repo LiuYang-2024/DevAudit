@@ -4,6 +4,7 @@ import re
 
 LEVELS = ["Critical", "High", "Medium", "Low", "Info"]
 VERDICTS = ("pass", "fail_confirmed", "needs_human_review", "insufficient_evidence")
+CAPPED_SOURCES = frozenset({"llm_proposal", "code_rag", "graph_rag"})
 MATCH = "verified_match"
 DIFF = "mismatch_detected"
 UNKNOWN = "unverifiable"
@@ -93,8 +94,12 @@ def guard(
     if (
         claim == "missing_role"
         and route
-        and any(
-            re.search(r"admin|role|scope", d, re.IGNORECASE) for d in route["depends"]
+        and (
+            any(
+                re.search(r"admin|role|scope", d, re.IGNORECASE)
+                for d in route["depends"]
+            )
+            or route.get("auth_chain_detected")
         )
     ):
         contradiction = True
@@ -111,11 +116,20 @@ def guard(
     }
 
 
-def verdict(checked, *, adequate=True, violation=False, semantic=False):
+def cap_verdict(outcome, evidence_source):
+    if evidence_source in CAPPED_SOURCES and outcome in ("pass", "fail_confirmed"):
+        return "needs_human_review"
+    return outcome
+
+
+def verdict(
+    checked, *, adequate=True, violation=False, semantic=False, evidence_source=None
+):
     if not adequate:
         return "insufficient_evidence"
     if (
         semantic
+        or evidence_source in CAPPED_SOURCES
         or not checked["evidence_verified"]
         or checked["evidence_support"] != "supported_by_fact"
     ):

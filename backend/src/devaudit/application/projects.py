@@ -40,6 +40,11 @@ def profile_view(row):
 
 
 NODES = ("embedding", "alignment", "test_gen", "cross_verify")
+DEFAULT_RETRIEVAL = {
+    "code_rag_enabled": False,
+    "graph_rag_enabled": False,
+    "top_k": 5,
+}
 
 
 def referenced(b, mid):
@@ -70,7 +75,40 @@ class Projects(Context):
         routes = override or routes
         effective = dict.fromkeys(NODES)
         models = {}
+        rcfg = c.get("retrieval_config") or DEFAULT_RETRIEVAL
         for node in NODES:
+            if node == "embedding":
+                mid = routes["embedding"]
+                if not mid:
+                    continue
+                m = self.profile(tx, mid)
+                require(
+                    m["provider_mode"] in ("disabled", "byom_api"),
+                    "INVALID_INPUT",
+                    400,
+                    "embedding 节点仅支持 disabled 或 byom_api",
+                )
+                if m["provider_mode"] == "disabled":
+                    continue
+                require(
+                    not c["strict_offline"] or m["declared_strict_local"],
+                    "STRICT_OFFLINE_CONFLICT",
+                    400,
+                    "严格离线与外部 embedding 路由冲突",
+                    suggestion="将 embedding 路由改回本机或禁用，自动回退纯本地词法检索",
+                )
+                if freeze or override:
+                    self.transport.validate(m, c["strict_offline"])
+                if rcfg.get("code_rag_enabled"):
+                    effective["embedding"] = mid
+                    if m["secret_ref"]:
+                        conflict(
+                            self.vault.compatible(
+                                ("ai", self.workspace, mid), m["secret_ref"]
+                            )
+                        )
+                    models[mid] = m
+                continue
             mid = routes[node] or c["ai_profile_id"]
             if not mid:
                 continue
@@ -87,7 +125,6 @@ class Projects(Context):
                     m["fingerprint"] = stamp
             if (
                 c["ai_profile_id"]
-                and node != "embedding"
                 and (node == "alignment" or group or override)
             ):
                 effective[node] = mid
@@ -136,6 +173,8 @@ class Projects(Context):
         c = pick(project, PROJECT) | pick(inputs, INPUT)
         c.update(
             blocking_policy=project["blocking_policy_json"],
+            retrieval_config=inputs.get("retrieval_config_json")
+            or DEFAULT_RETRIEVAL.copy(),
             ai_provider_mode=self.profile(tx, c["ai_profile_id"])["provider_mode"]
             if c["ai_profile_id"]
             else "disabled",
@@ -222,7 +261,11 @@ class Projects(Context):
                     self.vault.owns(("target", self.workspace, pid, role), ref)
                     or target_ref(old, role) == ref
                 )
-            values = pick(c, INPUT) | {column(k): c[k] for k in ARRAYS}
+            values = (
+                pick(c, INPUT)
+                | {column(k): c[k] for k in ARRAYS}
+                | {"retrieval_config_json": c.get("retrieval_config", DEFAULT_RETRIEVAL)}
+            )
             if new:
                 tx.insert(
                     "project_inputs",
@@ -347,6 +390,13 @@ class Projects(Context):
                 for binding in tx.rows(
                     "ai_routing", workspace_id=self.workspace, ai_profile_id=mid
                 ):
+                    if binding["node_type"] == "embedding":
+                        require(
+                            data["provider_mode"] in ("disabled", "byom_api"),
+                            "INVALID_INPUT",
+                            400,
+                            "embedding 节点仅支持 disabled 或 byom_api",
+                        )
                     require(
                         data["provider_mode"] == "disabled"
                         or data["declared_strict_local"]

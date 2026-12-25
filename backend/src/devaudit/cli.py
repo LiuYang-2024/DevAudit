@@ -180,7 +180,9 @@ def main(argv=None):
     bench = commands.add_parser("eval")
     bench.add_argument("--suite", choices=["demo-report-app"], required=True)
     bench.add_argument(
-        "--experiment", choices=["E0-static", "E0", "E1", "E1b"], required=True
+        "--experiment",
+        choices=["E0-static", "E0", "E1", "E1b", "E2", "E3"],
+        required=True,
     )
     bench.add_argument("--database", type=Path, default=Path("data/eval.db"))
     argv = sys.argv[1:] if argv is None else argv
@@ -211,7 +213,7 @@ def dispatch(args):
 
     def gold():
         rows = json.loads(service.inputs.bytes("golden.json", {"exclude_globs": []}))
-        if args.experiment == "E1b":
+        if args.experiment in ("E1b", "E2", "E3"):
             rows.extend(
                 json.loads(
                     service.inputs.bytes("golden-m1b.json", {"exclude_globs": []})
@@ -219,11 +221,22 @@ def dispatch(args):
             )
         return rows
 
+    def gold_m2():
+        return json.loads(service.inputs.bytes("golden-m2.json", {"exclude_globs": []}))
+
     if args.experiment == "E0-static":
         result = evaluate(service, gold)
     else:
-        with lab(SUITE, teaching_pages=args.experiment == "E1b") as sandbox:
-            result = evaluate_dynamic(service, gold, sandbox, args.experiment)
+        with lab(
+            SUITE, teaching_pages=args.experiment in ("E1b", "E2", "E3")
+        ) as sandbox:
+            result = evaluate_dynamic(
+                service,
+                gold,
+                sandbox,
+                args.experiment,
+                gold_m2 if args.experiment in ("E2", "E3") else None,
+            )
     print(canonical(result))
     return 0 if result["passed"] else 1
 

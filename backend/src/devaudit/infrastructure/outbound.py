@@ -190,6 +190,88 @@ class OpenAICompatAdapter:
                 )
         return {"url": url, "model": model, "body": body}
 
+    def embedding_envelope(self, profile, strict, texts):
+        require(profile["provider_mode"] == "byom_api")
+        self.validate(profile, strict)
+        model = profile["model_name"]
+        base = profile["base_url"].rstrip("/")
+        preset = profile["preset_type"]
+        if preset == "gemini":
+            if not re.search(r"/v\d+(?:beta)?$", base):
+                base += "/v1beta"
+            mname = model.removeprefix("models/")
+            url = base + "/models/" + mname + ":batchEmbedContents"
+            body = {
+                "requests": [
+                    {
+                        "model": "models/" + mname,
+                        "content": {"parts": [{"text": t}]},
+                    }
+                    for t in texts
+                ]
+            }
+        elif preset == "ollama":
+            url = base.removesuffix("/api") + "/api/embed"
+            body = {"model": model, "input": list(texts)}
+        else:
+            if not urlsplit(base).path:
+                base += "/v1"
+            url = (
+                base
+                if base.endswith("/embeddings")
+                else base + "/embeddings"
+            )
+            body = {"model": model, "input": list(texts)}
+        return {"url": url, "model": model, "body": body}
+
+    async def embed(self, profile, strict, envelope, key):
+        require(profile["provider_mode"] == "byom_api")
+        self.validate(profile, strict)
+        expected = self.embedding_envelope(profile, strict, [])
+        require(
+            envelope["url"] == expected["url"]
+            and envelope["model"] == expected["model"],
+            UNSAFE,
+        )
+        headers = {"Content-Type": "application/json"}
+        preset = profile["preset_type"]
+        if key:
+            if preset == "gemini":
+                headers["x-goog-api-key"] = key
+            else:
+                headers["Authorization"] = "Bearer " + key
+        status, _, raw = await exchange(
+            "POST",
+            envelope["url"],
+            headers,
+            profile["timeout_sec"],
+            local=profile["declared_strict_local"],
+            content=canonical(envelope["body"]).encode(),
+        )
+        require(200 <= status < 300, "MODEL_UNAVAILABLE")
+        try:
+            data = json.loads(raw)
+            if preset == "gemini":
+                vectors = [item["values"] for item in data["embeddings"]]
+            elif preset == "ollama":
+                vectors = data["embeddings"]
+            else:
+                items = sorted(data["data"], key=lambda x: x.get("index", 0))
+                vectors = [item["embedding"] for item in items]
+            require(
+                isinstance(vectors, list)
+                and all(
+                    isinstance(vec, list)
+                    and vec
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vec)
+                    for vec in vectors
+                ),
+                "INVALID_MODEL_JSON",
+            )
+            return [[float(v) for v in vec] for vec in vectors]
+        except (ValueError, TypeError, KeyError, IndexError, RecursionError):
+            raise Problem("INVALID_MODEL_JSON") from None
+
     async def generate(self, profile, strict, envelope, key):
         self.validate(profile, strict)
         expected = self.envelope(profile, strict, "")
