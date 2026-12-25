@@ -9,7 +9,15 @@ from devaudit.domain.verdict import MATCH, blocking
 
 from .base import now, uid
 from .models import Models
-from .plans import auth_for, check_policy, missing_roles, plan_digest, render_path
+from .plans import (
+    MAX_E2E_PROBES,
+    auth_for,
+    check_policy,
+    missing_roles,
+    missing_roles_e2e,
+    plan_digest,
+    render_path,
+)
 from .regression import LIMIT, proposal
 from .reports import advance, event
 
@@ -36,6 +44,89 @@ def dynamic_evidence(b, case, attempt, scope, payload):
 def reconcile_dynamic(tx, b, cases, attempts):
     """Combine original expectations across the role matrix, preserving static context."""
     last = {a["test_case_id"]: a for a in attempts if a["runner"] == "httpx"}
+    e2e_attempts = [a for a in attempts if a["runner"] == "playwright"]
+    bid = b["id"]
+    build = b["build_manifest_json"]["build_consistency"]
+    policy = b["input_snapshot_json"].get("blocking_policy") or {}
+    for ea in e2e_attempts:
+        details = ea.get("assertion_details_json") or {}
+        probe = details.get("e2e_probe") or {}
+        res = details.get("e2e_result") or {}
+        if not probe:
+            continue
+        passed = ea["exec_status"] == "PASSED"
+        failed = ea["exec_status"] == "ASSERTION_FAILED"
+        probe_id = probe.get("probe_id", "e2e")
+        route_path = probe.get("path", "/")
+        role = probe.get("role", "anonymous")
+        kind = probe.get("kind", "route_render")
+        defect_types = list(res.get("defect_types") or [])
+        screenshots = [
+            {
+                "artifact_id": s["artifact_id"],
+                "route_path": s.get("route_path", route_path),
+                "preview_url": f"/api/v1/batches/{bid}/e2e-artifacts/{s['artifact_id']}",
+                "sha256": s["sha256"],
+                "width": s["width"],
+                "height": s["height"],
+                "redacted": True,
+                "purged": False,
+            }
+            for s in (res.get("screenshots") or [])
+        ]
+        e2e_evidence = {
+            "probe_id": probe_id,
+            "kind": kind,
+            "route_path": route_path,
+            "role": role,
+            "defect_types": defect_types,
+            "console_errors": list(res.get("console_errors") or []),
+            "page_errors": list(res.get("page_errors") or []),
+            "failed_requests": list(res.get("failed_requests") or []),
+            "blocked_requests": list(res.get("blocked_requests") or []),
+            "screenshots": screenshots,
+            "purged": False,
+        }
+        scope = "已批准 Playwright 前端页面与路由隔离探测"
+        if build != MATCH:
+            scope += f"；未核验构建（{build}），动态结论仅归因于运行页面路由与角色，不直接归因源码行号"
+        severity = "Info" if passed else "High"
+        category = "impl_defect" if failed else "unverified"
+        verdict_val = (
+            "pass" if passed else "fail_confirmed" if failed else "insufficient_evidence"
+        )
+        tx.insert(
+            "findings",
+            id=uid(),
+            batch_id=bid,
+            checkpoint_id=f"e2e:{probe_id}",
+            req_id=None,
+            title=f"前端 E2E 探测{'通过' if passed else '异常'} · {route_path}",
+            category=category,
+            severity=severity,
+            is_blocking=failed and blocking(policy, severity, category),
+            verdict=verdict_val,
+            evidence_source="dynamic_playwright",
+            evidence_scope=scope,
+            location_ref=f"{route_path} [role={role}]",
+            path_valid=True,
+            symbol_aligned=None,
+            evidence_support="supported_by_fact" if (passed or failed) else "unverified_semantic",
+            evidence_verified=bool(passed or failed),
+            evidence_payload_json={
+                "check": "e2e",
+                "runner": "playwright",
+                "attempt_id": ea["id"],
+                "primary_attempt_id": ea["id"],
+                "test_case_id": ea["test_case_id"],
+                "role": role,
+                "operation": f"GET {route_path}",
+                "build_consistency": build,
+                "e2e_evidence": e2e_evidence,
+            },
+            next_action="保留脱敏截图依据" if passed else "核对前端登录/路由错误与脱敏截图",
+            created_at=now(),
+        )
     boundary = [
         a
         for a in attempts
@@ -336,8 +427,9 @@ class Execution(Models):
         ]
         regular = [r for r in records if r["runner"] == "httpx"]
         extra = [r for r in records if r["runner"] == "schemathesis"]
+        e2e_rows = [r for r in records if r["runner"] == "playwright"]
         conflict(
-            len(records) == len(regular) + len(extra)
+            len(records) == len(regular) + len(extra) + len(e2e_rows)
             and len(regular) == len(selected)
             and {r["test_case_id"] for r in regular} == selected.keys()
         )
@@ -345,7 +437,7 @@ class Execution(Models):
         if extra or runtime.get("fuzz_plan", {}).get("enabled"):
             plan = proposal(b, cases, True)
             conflict(
-                len(records) <= LIMIT
+                len(regular) + len(extra) <= LIMIT
                 and runtime["approved_plans"][a["id"]] == runtime["fuzz_plan"] == plan
             )
             conflict(
@@ -356,7 +448,30 @@ class Execution(Models):
                 if row["exec_status"] == "PENDING":
                     conflict(row["assertion_details_json"] == dict(sample=sample))
                 conflict(not row["is_mutating"] and row["role"] == sample["role"])
-        for row in records:
+        if e2e_rows or (runtime.get("e2e_plan") or {}).get("enabled"):
+            e2e_plan = runtime.get("e2e_plan") or {}
+            approved_e2e = (runtime.get("approved_e2e_plans") or {}).get(a["id"])
+            selected_probes = [
+                p for p in (e2e_plan.get("probes") or []) if p.get("selected")
+            ]
+            conflict(
+                approved_e2e == e2e_plan
+                and 1 <= len(selected_probes) <= MAX_E2E_PROBES
+                and len(e2e_rows) == len(selected_probes)
+            )
+            for row, probe in zip(e2e_rows, selected_probes):
+                conflict(
+                    row["approval_id"] == a["id"]
+                    and not row["is_mutating"]
+                    and row["role"] == probe["role"]
+                )
+                if row["exec_status"] == "PENDING":
+                    conflict(
+                        not row["dispatched_at"]
+                        and (row["assertion_details_json"] or {}).get("e2e_probe", {}).get("probe_id")
+                        == probe["probe_id"]
+                    )
+        for row in [*regular, *extra]:
             case = selected[row["test_case_id"]]
             conflict(
                 row["approval_id"] == a["id"]
@@ -374,14 +489,28 @@ class Execution(Models):
             if b["cancel_requested"] or b["status"] != "DYNAMIC_TESTING":
                 return
             cases, records = self.validate_approval(tx, b)
-            pending = [
+            pending_api = [
                 cases[a["test_case_id"]]
                 for a in records
-                if a["exec_status"] == "PENDING"
+                if a["runner"] != "playwright" and a["exec_status"] == "PENDING"
             ]
-            if missing_roles(self, b, pending):
+            pending_e2e = [
+                a
+                for a in records
+                if a["runner"] == "playwright" and a["exec_status"] == "PENDING"
+            ]
+            e2e_plan = (b["runtime_json"] or {}).get("e2e_plan")
+            if missing_roles(self, b, pending_api) or (
+                pending_e2e and missing_roles_e2e(self, b, e2e_plan)
+            ):
                 return
-        asyncio.run(self.run_roles(bid, sorted({case["role"] for case in pending})))
+        if pending_api:
+            asyncio.run(
+                self.run_roles(bid, sorted({case["role"] for case in pending_api}))
+            )
+        e2e_ms = 0
+        if pending_e2e:
+            e2e_ms = self.run_e2e(bid)
         with self.store.transaction(True) as tx:
             b = self.batch(tx, bid)
             if b["cancel_requested"] or b["status"] != "DYNAMIC_TESTING":
@@ -390,13 +519,159 @@ class Execution(Models):
             if any(a["exec_status"] in {"DISPATCHING", "PENDING"} for a in records):
                 return
             reconcile_dynamic(tx, b, tx.rows("test_cases", batch_id=bid), records)
+            timings = dict(b["stage_timings_json"] or {})
+            timings["dynamic_ms"] = int((monotonic() - start) * 1000)
+            if pending_e2e or any(a["runner"] == "playwright" for a in records):
+                timings["e2e_ms"] = int(timings.get("e2e_ms", 0)) + e2e_ms
             advance(
                 tx,
                 b,
                 "REPORT_GENERATING",
-                stage_timings_json=b["stage_timings_json"]
-                | {"dynamic_ms": int((monotonic() - start) * 1000)},
+                stage_timings_json=timings,
             )
+
+    def claim_e2e(self, bid):
+        with self.store.transaction(True) as tx:
+            b = self.batch(tx, bid)
+            if b["cancel_requested"] or b["status"] != "DYNAMIC_TESTING":
+                return None
+            records = tx.rows("execution_attempts", batch_id=bid, runner="playwright")
+            if any(a["exec_status"] == "DISPATCHING" for a in records):
+                return None
+            row = next((a for a in records if a["exec_status"] == "PENDING"), None)
+            if not row:
+                return None
+            probe = (row["assertion_details_json"] or {}).get("e2e_probe") or {}
+            role = probe.get("role") or row["role"]
+            auth = auth_for(b, role) if role and role != "anonymous" else None
+            if auth and not self.vault.owns(
+                ("target", self.workspace, b["project_id"], role), auth["secret_ref"]
+            ):
+                return None
+            tx.update(
+                "execution_attempts",
+                {"id": row["id"], "exec_status": "PENDING", "dispatched_at": None},
+                exec_status="DISPATCHING",
+                dispatched_at=now(),
+            )
+            return b, row, probe, auth
+
+    def run_e2e(self, bid):
+        e2e_start = monotonic()
+        while claim := self.claim_e2e(bid):
+            b, row, probe, auth = claim
+            c = b["input_snapshot_json"]
+            e2e_cfg = c.get("e2e_config") or {}
+            e2e_plan = (b["runtime_json"] or {}).get("e2e_plan") or {}
+            target_url = e2e_plan.get("target_url") or c.get("frontend_url") or c.get("target_base_url")
+            role = probe.get("role") or row["role"]
+            credential = None
+            if auth:
+                credential = self.vault.get(
+                    ("target", self.workspace, b["project_id"], role),
+                    auth["secret_ref"],
+                )
+                self.cleaner.remember(credential)
+            p_start = monotonic()
+            try:
+                res = self.e2e_runner.run_probe(
+                    target_url,
+                    probe,
+                    workspace_hash=self.workspace,
+                    batch_id=bid,
+                    credential=credential,
+                    auth_type=auth["type"] if auth else None,
+                    auth_header_name=auth.get("header_name") if auth else None,
+                    capture_screenshots=bool(e2e_cfg.get("capture_screenshots", True)),
+                    timeout_sec=int(e2e_cfg.get("timeout_sec", 15)),
+                    cleaner=self.cleaner,
+                )
+                exec_status = "PASSED" if res["passed"] else "ASSERTION_FAILED"
+                actual_status = res.get("actual_status")
+                if actual_status is not None and not (100 <= actual_status <= 599):
+                    actual_status = None
+                screenshots_meta = list(res.get("screenshots") or [])
+                public_shots = [
+                    {
+                        "artifact_id": s["artifact_id"],
+                        "route_path": s["route_path"],
+                        "sha256": s["sha256"],
+                        "width": s["width"],
+                        "height": s["height"],
+                        "redacted": True,
+                        "purged": False,
+                    }
+                    for s in screenshots_meta
+                ]
+                sanitized_res = dict(res, screenshots=public_shots)
+                save_payload = {
+                    "exec_status": exec_status,
+                    "actual_status": actual_status,
+                    "duration_ms": int(res.get("duration_ms", int((monotonic() - p_start) * 1000))),
+                    "sanitized_request_json": {
+                        "method": "GET",
+                        "path": probe.get("path", "/"),
+                    },
+                    "assertion_details_json": {
+                        "e2e_probe": probe,
+                        "e2e_result": sanitized_res,
+                    },
+                }
+            except Exception:
+                screenshots_meta = []
+                save_payload = {
+                    "exec_status": "NETWORK_ERROR",
+                    "error_code": "E2E_EXECUTION_ERROR",
+                    "duration_ms": int((monotonic() - p_start) * 1000),
+                    "sanitized_request_json": {
+                        "method": "GET",
+                        "path": probe.get("path", "/"),
+                    },
+                    "assertion_details_json": {
+                        "e2e_probe": probe,
+                        "e2e_result": {
+                            "passed": False,
+                            "defect_types": ["route_error"],
+                            "console_errors": [],
+                            "page_errors": [],
+                            "failed_requests": [],
+                            "blocked_requests": [],
+                            "screenshots": [],
+                        },
+                    },
+                }
+            with self.store.transaction(True) as tx:
+                cur = self.batch(tx, bid)
+                if cur["status"] != "DYNAMIC_TESTING" or not tx.rows(
+                    "execution_attempts", id=row["id"], exec_status="DISPATCHING"
+                ):
+                    return int((monotonic() - e2e_start) * 1000)
+                tx.update(
+                    "execution_attempts",
+                    {"id": row["id"], "exec_status": "DISPATCHING"},
+                    finished_at=now(),
+                    **save_payload,
+                )
+                stamp = now()
+                for s in screenshots_meta:
+                    tx.insert(
+                        "e2e_artifacts",
+                        id=s["artifact_id"],
+                        batch_id=bid,
+                        attempt_id=row["id"],
+                        probe_id=s["probe_id"],
+                        route_path=s["route_path"],
+                        artifact_kind="screenshot",
+                        rel_path=s["rel_path"],
+                        sha256=s["sha256"],
+                        byte_size=s["byte_size"],
+                        width=s["width"],
+                        height=s["height"],
+                        redacted=True,
+                        purged=False,
+                        created_at=stamp,
+                    )
+        return int((monotonic() - e2e_start) * 1000)
 
     async def run_roles(self, bid, roles):
         async with asyncio.TaskGroup() as tasks:
@@ -408,7 +683,11 @@ class Execution(Models):
             b = self.batch(tx, bid)
             if b["cancel_requested"] or b["status"] != "DYNAMIC_TESTING":
                 return
-            records = tx.rows("execution_attempts", batch_id=bid, role=role)
+            records = [
+                a
+                for a in tx.rows("execution_attempts", batch_id=bid, role=role)
+                if a["runner"] != "playwright"
+            ]
             if any(a["exec_status"] == "DISPATCHING" for a in records):
                 return
             row = next((a for a in records if a["exec_status"] == "PENDING"), None)

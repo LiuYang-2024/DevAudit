@@ -53,6 +53,14 @@ def trim_business(tx, batch):
             graph_json=dict(graph_data, nodes=trimmed_nodes),
             purged=True,
         )
+    for row in tx.rows("e2e_artifacts", batch_id=bid):
+        tx.update(
+            "e2e_artifacts",
+            {"id": row["id"]},
+            purged=True,
+            rel_path=None,
+            byte_size=0,
+        )
     for row in tx.rows("execution_attempts", batch_id=bid):
         tx.update(
             "execution_attempts",
@@ -73,6 +81,48 @@ def trim_business(tx, batch):
                 dict(ch, summary=None, purged=True)
                 for ch in payload["retrieved_chunks"]
             ]
+        if isinstance(payload.get("linter_evidence"), dict):
+            le = payload["linter_evidence"]
+            links["linter_evidence"] = pick(
+                le,
+                "contract_id contract_name contract_type source_module target_module file line ignored_imports_count",
+            )
+        if isinstance(payload.get("e2e_evidence"), dict):
+            ee = payload["e2e_evidence"]
+            links["e2e_evidence"] = {
+                "probe_id": ee.get("probe_id"),
+                "kind": ee.get("kind"),
+                "route_path": ee.get("route_path"),
+                "role": ee.get("role"),
+                "defect_types": list(ee.get("defect_types") or []),
+                "console_errors": [],
+                "page_errors": [],
+                "failed_requests": [],
+                "blocked_requests": [],
+                "screenshots": [
+                    dict(s, purged=True) for s in (ee.get("screenshots") or [])
+                ],
+                "purged": True,
+            }
+        if isinstance(payload.get("cross_verify"), dict):
+            cv = payload["cross_verify"]
+            links["cross_verify"] = {
+                "status": cv.get("status"),
+                "conflict_detected": bool(cv.get("conflict_detected", False)),
+                "opinions": [
+                    {
+                        "node_type": op.get("node_type"),
+                        "model": op.get("model"),
+                        "stance": op.get("stance"),
+                        "category": op.get("category"),
+                        "severity": op.get("severity"),
+                        "evidence_verified": bool(op.get("evidence_verified", False)),
+                        "rationale": None,
+                        "citations": [],
+                    }
+                    for op in (cv.get("opinions") or [])
+                ],
+            }
         tx.update(
             "findings",
             {"id": row["id"]},
@@ -122,6 +172,8 @@ def purge(service, bid=None, days=None, dry_run=False, notify=None):
                 {"id": current},
                 runtime_json={"purge_state": "pending"},
             )
+        if getattr(service, "e2e_runner", None):
+            service.e2e_runner.purge_batch_artifacts(service.workspace, current)
         with service.store.transaction(True) as tx:
             eligible = tx.purge_candidates(service.workspace, current, None)
             conflict(eligible and eligible[0]["reason"] == "eligible")

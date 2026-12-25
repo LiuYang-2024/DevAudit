@@ -10,6 +10,7 @@ from fastapi.responses import (
     FileResponse,
     JSONResponse,
     RedirectResponse,
+    Response,
     StreamingResponse,
 )
 from starlette.concurrency import run_in_threadpool
@@ -77,6 +78,7 @@ ROUTES = {
     21: ("GET", "/batches/{batch_id}/findings"),
     22: ("GET", "/findings/{finding_id}"),
     23: ("POST", "/findings/{finding_id}/review"),
+    35: ("GET", "/batches/{batch_id}/e2e-artifacts/{artifact_id}"),
 }
 BODY = {
     14: Routing,
@@ -273,9 +275,10 @@ async def stream(s, rid, last):
 def endpoint(op):
     async def handle(request: Request):
         s = request.app.state.service
+        for pv in request.path_params.values():
+            require(bool(pv) and ID.fullmatch(pv))
         rid = next(iter(request.path_params.values()), None)
         key = request.headers.get("idempotency-key")
-        require(not rid or ID.fullmatch(rid))
         if op in (2, 9, 15, 17, 20, 23, 25, 26, 32):
             require(
                 len(request.headers.getlist("idempotency-key")) == 1
@@ -291,6 +294,18 @@ def endpoint(op):
         data = input_for(op, raw, request)
         if op == 19:
             return await stream(s, rid, request.headers.get("last-event-id"))
+        if op == 35:
+            bid = request.path_params["batch_id"]
+            aid = request.path_params["artifact_id"]
+            png = await run_in_threadpool(s.read_e2e_artifact, bid, aid)
+            return Response(
+                content=png,
+                media_type="image/png",
+                headers={
+                    "Content-Disposition": f'inline; filename="{aid}.png"',
+                    "Content-Security-Policy": "default-src 'none'; sandbox",
+                },
+            )
         result = await run_in_threadpool(perform, s, op, rid, key, data, query)
         if op in (27, 29) or op == 16 and query.download:
             return attachment(op, rid, s.cleaner.clean(result), query)

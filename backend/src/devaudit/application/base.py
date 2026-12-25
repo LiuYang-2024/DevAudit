@@ -4,7 +4,17 @@ from uuid import uuid4
 
 from devaudit.domain.safety import Problem, digest, require
 
-from .ports import Chunker, Credentials, GraphEngine, Inputs, Outbound, Store, Workflow
+from .ports import (
+    Chunker,
+    Credentials,
+    E2ERunner,
+    GraphEngine,
+    Inputs,
+    Linter,
+    Outbound,
+    Store,
+    Workflow,
+)
 
 
 class SafeErrors(AbstractContextManager):
@@ -42,6 +52,26 @@ def request_digest(op, body):
             "top_k": 5,
         }:
             cleaned.pop("retrieval_config", None)
+        if cleaned.get("linter_config_path") is None:
+            cleaned.pop("linter_config_path", None)
+        if cleaned.get("linter_enabled") is False:
+            cleaned.pop("linter_enabled", None)
+        if cleaned.get("frontend_url") is None:
+            cleaned.pop("frontend_url", None)
+        if cleaned.get("e2e_config") == {
+            "enabled": False,
+            "routes": [],
+            "login_flow": None,
+            "capture_screenshots": True,
+            "timeout_sec": 15,
+        }:
+            cleaned.pop("e2e_config", None)
+        if cleaned.get("cross_verify_config") == {
+            "enabled": False,
+            "independent_prompt": True,
+            "max_candidates": 16,
+        }:
+            cleaned.pop("cross_verify_config", None)
         body = cleaned
     if op == 9 and body.get("provider_mode") in ("disabled", "byom_api"):
         from .schema import Profile
@@ -64,6 +94,8 @@ class Context:
         threshold=2,
         chunker: Chunker | None = None,
         graph_engine: GraphEngine | None = None,
+        linter: Linter | None = None,
+        e2e_runner: E2ERunner | None = None,
     ):
         self.teaching_url = None
         self.teaching_pid = None
@@ -79,6 +111,8 @@ class Context:
         self.workflow = workflow
         self.chunker = chunker
         self.graph_engine = graph_engine
+        self.linter = linter
+        self.e2e_runner = e2e_runner
         require(threshold > 0)
         self.threshold = threshold
 

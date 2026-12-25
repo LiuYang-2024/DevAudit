@@ -1,0 +1,38 @@
+[
+  {
+    "id": "CP-05",
+    "kind": "layer_violation",
+    "req_id": "REQ-007",
+    "contract_id": "no_direct_repo",
+    "expected_file": "api/admin_stats.py",
+    "expected_line": 3,
+    "expected_source_module": "src.api.admin_stats",
+    "expected_target_module": "src.repo",
+    "expected_evidence_source": "deterministic_linter",
+    "expected_category": "rule_violation",
+    "expected_verdict": "fail_confirmed"
+  },
+  {
+    "id": "CP-M3-01",
+    "kind": "e2e_defect",
+    "route_path": "/ui/login",
+    "probe_kind": "login_check",
+    "expected_defect_types": [
+      "login_failed",
+      "api_request_failed"
+    ],
+    "expected_evidence_source": "dynamic_playwright",
+    "expected_category": "impl_defect",
+    "expected_verdict": "fail_confirmed",
+    "require_redacted_screenshot": true
+  },
+  {
+    "id": "CP-M3-02",
+    "kind": "cross_verify_conflict",
+    "expected_status": "conflict",
+    "expected_stance": "challenge",
+    "require_conflict_detected": true,
+    "require_evidence_verified": true,
+    "require_capped": true
+  }
+]

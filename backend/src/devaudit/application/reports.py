@@ -313,6 +313,24 @@ class Reports(Projects):
         retrieved = payload.get("retrieved_chunks") or []
         if payload.get("purged") and retrieved:
             retrieved = [dict(ch, summary=None, purged=True) for ch in retrieved]
+        e2e_evidence = payload.get("e2e_evidence")
+        if isinstance(e2e_evidence, dict):
+            e2e_evidence = dict(e2e_evidence)
+            shots = e2e_evidence.get("screenshots") or []
+            if shots:
+                art_map = {
+                    a["id"]: a for a in tx.rows("e2e_artifacts", batch_id=b["id"])
+                }
+                e2e_evidence["screenshots"] = [
+                    dict(
+                        s,
+                        purged=bool(
+                            s.get("purged")
+                            or (art_map.get(s.get("artifact_id")) or {}).get("purged")
+                        ),
+                    )
+                    for s in shots
+                ]
         detail = (
             finding_view(f)
             | pick(payload, "requirement diff code_location locations")
@@ -323,11 +341,27 @@ class Reports(Projects):
                 "attempt_id": payload.get("attempt_id"),
                 "retrieved_chunks": retrieved,
                 "graph_node_id": graph_node_id,
+                "linter_evidence": payload.get("linter_evidence"),
+                "e2e_evidence": e2e_evidence,
+                "cross_verify": payload.get("cross_verify"),
             }
         )
         return links.project(
             detail, b["build_manifest_json"]["build_consistency"], payload
         )
+
+    def read_e2e_artifact(self, bid, aid):
+        with self.store.transaction() as tx:
+            self.batch(tx, bid)
+            row = tx.get("e2e_artifacts", id=aid, batch_id=bid)
+            require(
+                not row["purged"] and row["rel_path"] and getattr(self, "e2e_runner", None),
+                "NOT_FOUND",
+                404,
+                "资源不可见",
+            )
+            rel_path, sha = row["rel_path"], row["sha256"]
+        return self.e2e_runner.read_screenshot(rel_path, sha)
 
     def publish(self, tx, b):
         conflict(

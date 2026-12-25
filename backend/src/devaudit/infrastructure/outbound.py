@@ -104,6 +104,50 @@ async def exchange(method, url, headers, timeout, *, local=True, content=None):
                 return r.status_code, r.headers.get("content-type", ""), bytes(data)
 
 
+def _extract_usage(data, preset):
+    """Extract genuine provider token usage only; never fabricate estimates."""
+    if not isinstance(data, dict):
+        return None
+    if preset == "gemini":
+        meta = data.get("usageMetadata")
+        if isinstance(meta, dict):
+            pt = meta.get("promptTokenCount")
+            ct = meta.get("candidatesTokenCount")
+            tt = meta.get("totalTokenCount")
+            if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (pt, ct, tt)):
+                return {
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "total_tokens": tt,
+                    "token_source": "provider_usage",
+                }
+        return None
+    if preset == "ollama":
+        pt = data.get("prompt_eval_count")
+        ct = data.get("eval_count")
+        if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (pt, ct)):
+            return {
+                "prompt_tokens": pt,
+                "completion_tokens": ct,
+                "total_tokens": pt + ct,
+                "token_source": "provider_usage",
+            }
+        return None
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        pt = usage.get("prompt_tokens")
+        ct = usage.get("completion_tokens")
+        tt = usage.get("total_tokens")
+        if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (pt, ct, tt)):
+            return {
+                "prompt_tokens": pt,
+                "completion_tokens": ct,
+                "total_tokens": tt,
+                "token_source": "provider_usage",
+            }
+    return None
+
+
 class OpenAICompatAdapter:
     def detect(self):
         rows, warnings = agents.catalog(model_endpoint)
@@ -273,6 +317,10 @@ class OpenAICompatAdapter:
             raise Problem("INVALID_MODEL_JSON") from None
 
     async def generate(self, profile, strict, envelope, key):
+        result, _ = await self.generate_with_usage(profile, strict, envelope, key)
+        return result
+
+    async def generate_with_usage(self, profile, strict, envelope, key):
         self.validate(profile, strict)
         expected = self.envelope(profile, strict, "")
         require(
@@ -300,7 +348,7 @@ class OpenAICompatAdapter:
                     content=canonical(envelope["body"]).encode(),
                 )
                 require(200 <= status < 300, "MODEL_UNAVAILABLE")
-            return agents.decode(raw)
+            return agents.decode(raw), None
         preset = profile["preset_type"]
         if key:
             if preset == "gemini":
@@ -327,7 +375,7 @@ class OpenAICompatAdapter:
             result = json.loads(text)
             canonical(result)
             require(isinstance(result, dict), "INVALID_MODEL_JSON")
-            return result
+            return result, _extract_usage(data, preset)
         except (ValueError, TypeError, KeyError, IndexError, RecursionError):
             raise Problem("INVALID_MODEL_JSON") from None
 

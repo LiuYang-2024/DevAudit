@@ -45,6 +45,9 @@ class Outbound(Protocol):
     async def generate(
         self, profile: dict, strict: bool, envelope: dict, key: str | None
     ) -> dict: ...
+    async def generate_with_usage(
+        self, profile: dict, strict: bool, envelope: dict, key: str | None
+    ) -> tuple[dict, dict | None]: ...
     async def embed(
         self, profile: dict, strict: bool, envelope: dict, key: str | None
     ) -> list[list[float]]: ...
@@ -88,3 +91,30 @@ class GraphEngine(Protocol):
 class Workflow(Protocol):
     def discard(self, thread_id: str) -> None: ...
     def run(self, service, bid: str) -> None: ...
+
+
+class Linter(Protocol):
+    def check(
+        self, config_text: str, files: dict[str, str], source_dir: str | None = None
+    ) -> dict: ...
+
+
+class E2ERunner(Protocol):
+    def probe(self) -> dict: ...
+    def run_probe(
+        self,
+        target_url: str,
+        probe: dict,
+        *,
+        workspace_hash: str,
+        batch_id: str,
+        credential: str | None = None,
+        auth_type: str | None = None,
+        auth_header_name: str | None = None,
+        capture_screenshots: bool = True,
+        timeout_sec: int = 15,
+        cleaner=None,
+    ) -> dict: ...
+    def read_screenshot(self, rel_path: str, expected_sha256: str) -> bytes: ...
+    def purge_batch_artifacts(self, workspace_hash: str, batch_id: str) -> int: ...
+    def check_ssrf_guard(self, allowed_url: str) -> bool: ...
