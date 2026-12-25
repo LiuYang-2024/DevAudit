@@ -6,7 +6,7 @@
 - 优先级：**P0（最高优先级，用户 2026-12-24 正式授权主攻）**
 - 目标：打造可复用、可外发的本地软件项目审查与验收 Web 平台与 CLI 内核（全量选项 C 能力，按方案 1 里程碑 M1a[S1~S4] / M1b → M4 逐层点亮）
 - 本地代码仓：`C:\Users\Windows\Desktop\项目\测试平台\DevAudit`（已同步至 `https://github.com/LiuYang-2024/DevAudit.git` `origin/main`；已注册至 Orca 仓库管理 `dda92eae-d346-4c66-a022-8e5594f1883b`）
-- 当前阶段：**M1b 正式验收缺陷修复中（`item:113` · Gemini Neon High 单轮定向修复 `MD-01`~`MD-04` 后复测）**（首轮正式验收 `main@819b6ca` 5/8 通过、检出 1 P0 + 2 P1 + 1 P2，详见 `docs/m1b/M1b正式测试验收报告.md`）
+- 当前阶段：**M1b 正式验收第二轮定向复测中（`item:113` · Gemini Neon High 独立工作区 `qa-m1b-r2`，零 Codex 消耗）**（`MD-01`~`MD-04` 全部修复合流并推送 `origin/main`：前端 67 单测/0 外链、后端 `ENG-01` 3/3 + 157 pytest + 4 组 eval 全过）
 - 模型额度调度备注：用户 2026-12-25 指令后续开发与验收优先切用 **Antigravity (`gemini-4-neon`, `effort=high`)** 顶替，避免消耗 Codex 5 小时额度（不记录任何账号凭证/密钥）
 - 最近更新：2026-12-25
 
@@ -27,12 +27,14 @@
 
 - 完成 M1b 双端并行开发与零冲突合流（`feat/m1b-backend@7a45101` + `feat/m1b-frontend@64c2b4c`）：合流后全量实测通过——`ENG-01` `lint-imports` 93 文件/239 依赖 3 kept/0 broken、存量 M1a 数据库无损升级 `002_m1b`（16 表/18 索引）、`pytest` 154 passed（136 M1a + 18 M1b）、前端 `tsc`/Vite `build`/0 外链/64 单测全通过、`devaudit eval` `E0-static`/`E0`/`E1`（7/7）与 `E1b`（9/9，Schemathesis 4.36.5 实跑 `CP-09` 零写）均退出 0，`item:110` 结项。
 
+- 完成 M1b 首轮 QA 全部 4 项缺陷修复并零冲突合流至 `main`（`a051f13`：修复 `MD-01` D4 白屏、`MD-02` P8 共同集消融对照、`MD-03` `OP-12` 鉴权标志/受管端点与脱敏误伤布尔值、`MD-04` 预算截断/OpenAPI 边界探针与 `OP-33` 耗时/安全明细；前端 67/67、后端 `ENG-01` 3/3 + 157 pytest + 4 组 eval 全过）。
+
 ## 进行中
-- **M1b 正式验收缺陷定向修复（`item:113` · Gemini Neon High 独立工作区 `fix-m1b-qa-r1`，零 Codex 消耗）**：
-  - 修复 `MD-01`（P0：`QuickSearch.tsx` `useEffect` 隐式返回 `scrollIntoView` Promise 致白屏）、`MD-02`（P1：`OP-33` 与 P8 共同集消融对照灰置不可并排）、`MD-03`（P1：`OP-12` 补透出 `requires_secret` 与受管端点 `base_url`）及 `MD-04`（P2：P5 `local` 项目剩余预算截断与开放 OpenAPI 边界探针、`OP-33` 透出 `stage_durations_ms`/`security_details`）。
+- **M1b 正式验收第二轮定向复测（`item:113` · Gemini Neon High 独立只读工作区 `qa-m1b-r2`）**：
+  - 复测 `MD-01`~`MD-04` 修复闭环（含真实 Playwright Chromium 端到端交互）并复跑全量回归门禁，更新 `docs/m1b/M1b正式测试验收报告.md`。
 
 ## 待办
-- 缺陷修复合流推送并验证全绿后，由 Gemini Neon High 验收 Worker 执行 M1b 第二轮定向复测，全部 8/8 通过后呈报用户终验。
+- 收到 M1b 第二轮正式验收报告，全部 8/8 通过后呈报用户终验，再由用户决定是否继续推进 M2（Code RAG / GraphRAG）。
 
 ## 阻塞事项
 - 无。
