@@ -64,6 +64,8 @@ export function GraphPage({ batch, epoch, refresh, focus }: Context & { focus?: 
       )
       .then((result) => {
         if (c.signal.aborted || authSignal.aborted) return
+        if (result.batch_id !== batch.batch_id)
+          throw new ApiError(404, { code: 'NOT_FOUND', message: '批次不可用' })
         setGraph(result)
         const discovered = new Set<string>()
         for (const n of result.nodes) {
@@ -169,6 +171,7 @@ export function GraphPage({ batch, epoch, refresh, focus }: Context & { focus?: 
         <div className="between">
           <div className="row" aria-label="图谱统计条">
             <h1 className="text-lg">跨层关系图谱</h1>
+            {batch.mode === 'blackbox' && <span className="badge">黑盒 · 仅契约与运行观测</span>}
             {graph?.graph_ready && (
               <>
                 <span className="badge">需求 {graph.stats.nodes_by_kind.requirement ?? 0}</span>
@@ -258,8 +261,7 @@ export function GraphPage({ batch, epoch, refresh, focus }: Context & { focus?: 
               />
               {hasSearch && (
                 <small role="status">
-                  本地命中 {matchedIds.size} 项
-                  {matchedIds.size > 0 && ' · 回车切换'}
+                  本地命中 {matchedIds.size} 项{matchedIds.size > 0 && ' · 回车切换'}
                 </small>
               )}
             </div>
@@ -289,9 +291,7 @@ export function GraphPage({ batch, epoch, refresh, focus }: Context & { focus?: 
         </fieldset>
 
         {graph?.graph_ready && graph.purged && (
-          <Notice tone="review">
-            本批临时代码片段已清理，以下保留只读拓扑与断链摘要。
-          </Notice>
+          <Notice tone="review">本批临时代码片段已清理，以下保留只读拓扑与断链摘要。</Notice>
         )}
       </div>
 
@@ -345,18 +345,14 @@ export function GraphPage({ batch, epoch, refresh, focus }: Context & { focus?: 
             <div className="empty">
               <Icon name="check_circle" />
               <h2>
-                {onlyBroken
-                  ? '当前筛选无断链（不代表动态全通过）'
-                  : '当前筛选条件下无匹配节点'}
+                {onlyBroken ? '当前筛选无断链（不代表动态全通过）' : '当前筛选条件下无匹配节点'}
               </h2>
               <p>
                 {onlyBroken
                   ? '未检测到满足当前筛选条件的静态断链，请结合工作台与动态验收报告确认运行表现。'
                   : '可清空筛选条件查看全图节点。'}
               </p>
-              <button onClick={clearFilters}>
-                {onlyBroken ? '显示全部节点' : '清空筛选'}
-              </button>
+              <button onClick={clearFilters}>{onlyBroken ? '显示全部节点' : '清空筛选'}</button>
             </div>
           ) : (
             <div className="graph-canvas-wrap">
@@ -415,13 +411,7 @@ export function GraphPage({ batch, epoch, refresh, focus }: Context & { focus?: 
                       fill="#FAFAFA"
                       stroke="#E4E4E7"
                     />
-                    <text
-                      x={col.x + 4}
-                      y={30}
-                      fontSize="12"
-                      fontWeight="600"
-                      fill="#52525B"
-                    >
+                    <text x={col.x + 4} y={30} fontSize="12" fontWeight="600" fill="#52525B">
                       {col.title}（{col.count}）
                     </text>
                   </g>
@@ -431,8 +421,7 @@ export function GraphPage({ batch, epoch, refresh, focus }: Context & { focus?: 
                   {layout.edges.map(({ edge, path }) => {
                     const isRag = edge.origin === 'retrieved'
                     const connected =
-                      !!selectedId &&
-                      (edge.source === selectedId || edge.target === selectedId)
+                      !!selectedId && (edge.source === selectedId || edge.target === selectedId)
                     const stroke = isRag ? '#2563EB' : connected ? '#0F172A' : '#94A3B8'
                     const marker = isRag
                       ? 'url(#arrow-rag)'
@@ -603,7 +592,7 @@ export function GraphPage({ batch, epoch, refresh, focus }: Context & { focus?: 
                   {brokenLinks.map((bl) => {
                     const targetId = nodes.some((n) => n.id === bl.source_node_id)
                       ? bl.source_node_id
-                      : bl.target_node_id ?? ''
+                      : (bl.target_node_id ?? '')
                     return (
                       <button
                         key={bl.id}

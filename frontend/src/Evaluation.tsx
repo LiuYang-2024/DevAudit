@@ -112,8 +112,8 @@ function Matrix({ picks, remove }: { picks: Picks; remove: (mode: Experiment) =>
     <section className="stack">
       <h2>共同集消融对照</h2>
       <p>
-        静态档独立展示全量指标。E0 → E1 → E1b → E2 → E3 → E4
-        仅展示同口径的共同集指标（锁定 M1a 7 项共同检查点，无综合分）。未返回的指标不补算。
+        静态档独立展示全量指标。E0 → E1 → E1b → E2 → E3 → E4 仅展示同口径的共同集指标（锁定 M1a 7
+        项共同检查点，无综合分）。未返回的指标不补算。
       </p>
       <div className="tablewrap">
         <table>
@@ -620,6 +620,25 @@ export function Evaluation() {
           <M3Matrix picks={picks} remove={remove} />
         </>
       )}
+      <BlindGuide />
     </div>
+  )
+}
+
+export function BlindGuide() {
+  return (
+    <details className="paper stack">
+      <summary>独立真实项目盲测 · 本机只读</summary>
+      <p>授权目录 → 前清单 → 离线扫描 → 后清单 → 人工复盘</p>
+      <p>
+        选择仓库外的独立授权样本和不重叠的独立空输出目录。不要使用靶场样本或包含符号链接的目录。在本机替换路径与样本编号后运行。
+      </p>
+      <pre>{'devaudit blind --root <只读目录> --out <独立空目录> --sample-id H01'}</pre>
+      <p>
+        核对 before.json 和 after.json 的全树 SHA-256 清单，新增、删除、修改均应为 0。检查
+        outbound_count 和 privacy_hits 均为 0，再按 review.json 与 review.md
+        模板复盘。结果不参与靶场统计。
+      </p>
+    </details>
   )
 }

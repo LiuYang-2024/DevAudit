@@ -19,6 +19,11 @@ export class ApiError extends Error {
   }
 }
 const remedies: Record<string, string> = {
+  MEMORY_RULE_VERSION_CONFLICT: '规则已变化，请核对最新状态后重新确认。',
+  MEMORY_RULE_CONFLICT:
+    '同一范围的规则已停用或决定不同。本次复核未保存，请管理已有规则或取消勾选后仅提交复核。',
+  LOGIN_EXCHANGE_FAILED: '上游登录被拒绝或响应不合规，请核对声明后重新输入。',
+  LOGIN_EXCHANGE_TIMEOUT: '上游登录超时，请核对目标后重新输入。',
   LOCAL_AUTH_REQUIRED: '从本机启动入口重新兑换会话。',
   ORIGIN_DENIED: '来源未授权，已停止操作。',
   NOT_FOUND: '资源不可见。',
@@ -136,6 +141,21 @@ async function request(path: string, options: Options = {}) {
       throw error
     }
     const problem = (await response.json().catch(() => null)) as Problem | null
+    if (
+      path.endsWith('/login-exchange') ||
+      (path === '/secrets/session' && (body as T.SecretInput).scope === 'login_exchange')
+    ) {
+      const code =
+        status === 502
+          ? 'LOGIN_EXCHANGE_FAILED'
+          : status === 504
+            ? 'LOGIN_EXCHANGE_TIMEOUT'
+            : (problem?.code ?? '')
+      throw new ApiError(status, {
+        code: Object.hasOwn(remedies, code) ? code : 'INVALID_INPUT',
+        message: status === 409 ? '换取会话已变化，请重新确认并输入。' : '登录换取未完成。',
+      })
+    }
     throw new ApiError(
       status,
       problem?.code ? problem : { code: 'HTTP_ERROR', message: '本机请求失败 (' + status + ')' },
@@ -170,14 +190,35 @@ export const api = {
       if (!signal?.aborted && !authSignal.aborted) index.projects(page.items)
       return page
     }),
-  createProject: (body: T.Config, intent: Intent) => post<T.Project>('/projects', body, intent),
+  createProject: (body: T.Config, intent: Intent, signal?: AbortSignal) =>
+    json<T.Project>('/projects', { method: 'POST', body, intent, signal }),
   project: (p: string, signal?: AbortSignal) => json<T.Project>(project(p), { signal }),
-  saveProject: (p: string, body: T.Config) =>
-    json<T.Project>(project(p) + '/inputs', { method: 'PUT', body }),
+  saveProject: (p: string, body: T.Config, signal?: AbortSignal) =>
+    json<T.Project>(project(p) + '/inputs', { method: 'PUT', body, signal }),
   probeOpenapi: (p: string, source: T.ProbeSource = 'auto') =>
     post<T.ContractProbe>(project(p) + '/probe-openapi', { source }),
   probeRuntime: (p: string) => post<T.RuntimeProbe>(project(p) + '/probe-runtime'),
-  secret: (body: T.SecretInput) => post<T.Secret>('/secrets/session', body),
+  secret: (body: T.SecretInput, signal?: AbortSignal) =>
+    json<T.Secret>('/secrets/session', { method: 'POST', body, signal }),
+  memoryRules: (p: string, query: T.Paging = {}, signal?: AbortSignal) =>
+    json<T.Page<T.MemoryRule>>(project(p) + '/memory-rules', { query, signal }),
+  updateMemoryRule: (
+    p: string,
+    r: string,
+    body: { action: T.MemoryAction; expected_version: number },
+    intent: Intent,
+    signal?: AbortSignal,
+  ) =>
+    json<{ memory_rule_id: string; enabled: boolean; deleted: boolean; version: number }>(
+      project(p) + '/memory-rules/' + id(r),
+      { method: 'POST', body, intent, signal },
+    ),
+  loginExchange: (
+    p: string,
+    body: { role: string; login_ref: string; login_exchange: T.LoginExchange },
+    intent: Intent,
+    signal?: AbortSignal,
+  ) => json<T.Secret>(project(p) + '/login-exchange', { method: 'POST', body, intent, signal }),
   // OP-08..14
   detectLocal: (signal?: AbortSignal) => json<T.Catalog>('/ai-profiles/detect-local', { signal }),
   saveRouting: (body: T.RoutingInput) => json<T.Routing>('/ai-routing', { method: 'PUT', body }),
@@ -224,8 +265,8 @@ export const api = {
       return page
     }),
   evidence: (f: string, signal?: AbortSignal) => json<T.Evidence>(finding(f), { signal }),
-  review: (f: string, body: T.ReviewInput, intent: Intent) =>
-    post<T.ReviewResult>(finding(f) + '/review', body, intent),
+  review: (f: string, body: T.ReviewInput, intent: Intent, signal?: AbortSignal) =>
+    json<T.ReviewResult>(finding(f) + '/review', { method: 'POST', body, intent, signal }),
   plan: (b: string, signal?: AbortSignal) => json<T.Plan>(batch(b) + '/test-cases', { signal }),
   savePlan: (b: string, body: T.PlanInput, intent: Intent) =>
     json<T.Batch>(batch(b) + '/test-cases', { method: 'PUT', body, intent }),
@@ -280,9 +321,15 @@ export const api = {
     query: T.Paging & { experiment?: T.Experiment; run_id?: string } = {},
     signal?: AbortSignal,
   ) => json<T.Page<T.Run>>('/eval/runs', { query, signal }),
-  async downloadReport(b: string, format: 'html' | 'md', report_revision?: number) {
+  async downloadReport(
+    b: string,
+    format: 'html' | 'md',
+    report_revision?: number,
+    signal?: AbortSignal,
+  ) {
     const response = await request(batch(b) + '/report/export', {
       query: { format, report_revision },
+      signal,
       accept: format === 'html' ? 'text/html' : 'text/markdown',
     })
     const raw = response.headers.get('X-Report-Revision') ?? ''
@@ -297,9 +344,12 @@ export const api = {
         code: 'BATCH_VERSION_CONFLICT',
         message: '报告修订号不符，已暂停下载。',
       })
+    const blob = await response.blob()
+    authSignal.throwIfAborted()
+    signal?.throwIfAborted()
     return {
       revision,
-      blob: await response.blob(),
+      blob,
       disposition: response.headers.get('Content-Disposition'),
     }
   },

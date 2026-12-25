@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, ApiError } from './api.ts'
-import { delivery } from './domain.ts'
+import { ManageRules, memoryLabels } from './MemoryRules.tsx'
+import { delivery, modes } from './domain.ts'
 import { batchLink, Icon, Notice, Skeleton, useAction, useLoad } from './ui.tsx'
 import { readReport, revisionNumber, saveFile } from './batchState.ts'
 import {
@@ -30,6 +31,7 @@ export function ReportPage(ctx: Context) {
 }
 function Current({ batch: b, epoch, locked, refresh, setSubmitting }: Context) {
   const retry = useRef(false)
+  const [downloadError, setDownloadError] = useState('')
   const data = useLoad(async (signal) => {
     try {
       return { epoch, report: await readReport(b, signal) }
@@ -69,9 +71,14 @@ function Current({ batch: b, epoch, locked, refresh, setSubmitting }: Context) {
           </ul>
         )}
         <div className="row">
+          <span className="badge">模式 · {r.mode ? modes[r.mode] : '未记录'}</span>
+          <span>
+            {r.observation_boundary ??
+              (r.mode === 'blackbox' ? '仅基于契约与运行态观测' : '观测边界未记录')}
+          </span>
           <Consistency build={r.build_consistency} contract={r.contract_consistency} />
           <span className="badge">
-            实际范围 · {r.execution_scope === 'dynamic' ? '动态验证' : '纯静态'}
+            实际范围 · {r.execution_scope === 'dynamic' ? '动态验证' : '纯静态 · 未实测'}
           </span>
           <span className="badge">严格离线 · {r.strict_offline ? '开启' : '关闭'}</span>
         </div>
@@ -93,7 +100,37 @@ function Current({ batch: b, epoch, locked, refresh, setSubmitting }: Context) {
         <h3>原始发现口径</h3>
         <Distribution counts={r.counts} />
       </div>
+      <section className="paper stack">
+        <div className="between">
+          <h2>人工记忆命中 · {r.memory_hits?.length ?? '未记录'}</h2>
+          <ManageRules project={b.project_id} label="管理当前项目规则" />
+        </div>
+        {!!r.memory_hits?.length && (
+          <p>首发时冻结。由人工记忆规则生效（可随时停用），本批人工复核优先。</p>
+        )}
+        {r.memory_hits?.map((h) => {
+          const entry = r.entries.find((f) => f.finding_id === h.finding_id)
+          return (
+            <div className="between" key={h.finding_id}>
+              <a
+                className="btn"
+                href={batchLink(b.project_id, b.batch_id) + '/findings/' + h.finding_id}
+              >
+                查看详情 · {h.finding_id}
+              </a>
+              {entry && <Tags item={entry} />}
+              <code>{h.memory_rule_id}</code>
+              <span>
+                {memoryLabels[h.applied_memory_decision]} ·{' '}
+                {h.effective ? '本修订生效' : '已由人工复核覆盖'}
+              </span>
+            </div>
+          )
+        })}
+      </section>
+      <Notice>{downloadError}</Notice>
       <Downloads
+        onError={setDownloadError}
         key={epoch}
         report={r}
         locked={locked}
@@ -166,8 +203,10 @@ function Downloads({
   report: r,
   locked,
   refresh,
+  onError,
   setSubmitting,
 }: {
+  onError: (text: string) => void
   report: Report
   locked: boolean
   refresh: Context['refresh']
@@ -183,16 +222,23 @@ function Downloads({
   function download(format: 'md' | 'html') {
     if (!version || busy) return
     setResult('')
+    onError('')
     action.run(
       format,
-      async (live) => {
-        const { blob, revision } = await api.downloadReport(r.batch_id, format, version)
+      async (live, signal) => {
+        const { blob, revision } = await api.downloadReport(r.batch_id, format, version, signal)
         if (!live()) return
         saveFile(blob, r.batch_id + '-r' + revision + '.' + format)
         setResult('已下载报告 r' + revision + ' · ' + format.toUpperCase())
       },
       (e) => {
-        if (e instanceof ApiError && e.problem.code === 'BATCH_VERSION_CONFLICT') setStale(true)
+        setStale(true)
+        onError(
+          e instanceof ApiError && e.problem.code === 'BATCH_VERSION_CONFLICT'
+            ? '报告修订号不符，文件已丢弃。请核对重读结果。'
+            : '下载失败，请核对重读结果后重新选择。',
+        )
+        void refresh()
       },
     )
   }

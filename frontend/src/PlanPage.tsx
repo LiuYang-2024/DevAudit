@@ -131,13 +131,13 @@ function PlanLoader(ctx: Context) {
           (previous.e2eEnabled !== !!plan.e2e?.enabled ||
             JSON.stringify([...previous.e2eProbeIds].sort()) !==
               JSON.stringify(
-                (plan.e2e?.probes.filter((pr) => pr.selected).map((pr) => pr.probe_id) ?? []).sort(),
+                (
+                  plan.e2e?.probes.filter((pr) => pr.selected).map((pr) => pr.probe_id) ?? []
+                ).sort(),
               )) && (
             <Notice tone="review">
               上次草稿的 Playwright E2E 探测为
-              {previous.e2eEnabled
-                ? '开启（' + previous.e2eProbeIds.length + ' 项探针）'
-                : '关闭'}
+              {previous.e2eEnabled ? '开启（' + previous.e2eProbeIds.length + ' 项探针）' : '关闭'}
               ，请核对当前计划。
             </Notice>
           )}
@@ -217,12 +217,7 @@ function Editor({
     show(false)
     confirm(false)
   }
-  function edit(
-    next: Draft[],
-    enabled = fuzz,
-    nextE2E = e2eEnabled,
-    nextE2EIds = e2eProbeIds,
-  ) {
+  function edit(next: Draft[], enabled = fuzz, nextE2E = e2eEnabled, nextE2EIds = e2eProbeIds) {
     setDraft(next)
     const nextFuzz = enabled && !fuzzScope(b, p, next).reason
     setFuzz(nextFuzz)
@@ -411,12 +406,12 @@ function Editor({
           <small>本批未配置前端 E2E 探测。</small>
         ) : !p.e2e.available ? (
           <div className="notice">
-            <div>
-              {p.e2e.reason || '未检测到 playwright 或 Chromium 内核，已自动跳过 E2E。'}
-            </div>
+            <div>{p.e2e.reason || '未检测到 playwright 或 Chromium 内核，已自动跳过 E2E。'}</div>
             <small>
               如需启用请执行：
-              <code>pip install &apos;devaudit[e2e]&apos; &amp;&amp; playwright install chromium</code>
+              <code>
+                pip install &apos;devaudit[e2e]&apos; &amp;&amp; playwright install chromium
+              </code>
               （不影响既有 API 用例保存与执行）。
             </small>
           </div>
@@ -500,8 +495,8 @@ function Editor({
                   disabled={!editable}
                   onChange={(e) => setConfirmE2E(e.target.checked)}
                 />
-                确认包含 E2E 探测（已保存{' '}
-                {p.e2e.probes.filter((pr) => pr.selected).length} 项探针，零写探针）
+                确认包含 E2E 探测（已保存 {p.e2e.probes.filter((pr) => pr.selected).length}{' '}
+                项探针，零写探针）
               </label>
             )}
           </>
@@ -585,6 +580,7 @@ function Editor({
         </section>
       </div>
       <footer className="bottom-bar">
+        {!readOnly && <FrozenLimits batch={b} compact />}
         {gate.invalid && <Notice>原角色绑定失效，已停止执行。请重建批次。</Notice>}
         <Notice>{action.error}</Notice>
         <div className="between">
@@ -641,6 +637,7 @@ function Editor({
             <p>
               {b.environment} · {b.target_base_url}
             </p>
+            <FrozenLimits batch={b} />
             {fuzz && (
               <label className="check">
                 <input
@@ -660,8 +657,7 @@ function Editor({
                   checked={confirmE2E}
                   onChange={(e) => setConfirmE2E(e.target.checked)}
                 />
-                确认包含 E2E 探测 · 已保存{' '}
-                {p.e2e?.probes.filter((pr) => pr.selected).length ?? 0}{' '}
+                确认包含 E2E 探测 · 已保存 {p.e2e?.probes.filter((pr) => pr.selected).length ?? 0}{' '}
                 项只读/受控登录探针（零写探针）
               </label>
             )}
@@ -707,5 +703,34 @@ function Editor({
       )}
       {gate.dialog}
     </>
+  )
+}
+
+export function FrozenLimits({
+  batch: b,
+  compact = false,
+}: {
+  batch: Context['batch']
+  compact?: boolean
+}) {
+  return (
+    (b.mode === 'blackbox' || !!b.login_exchange_roles?.length) && (
+      <section className={compact ? '' : 'paper stack'}>
+        <strong>
+          本批冻结 · 只读重试上限 {b.blackbox_policy?.readonly_max_retries ?? 0}
+          {!!b.login_exchange_roles?.length && ' · 每角色至多换新一次（预期 401 不刷新）'}
+        </strong>
+        {!compact && !!b.login_exchange_roles?.length && (
+          <p>换取角色 · {b.login_exchange_roles.join('、')}</p>
+        )}
+        {!compact && b.mode === 'blackbox' && (
+          <p>
+            每秒请求 {b.blackbox_policy?.rate_limit_rps ?? '不额外限制'} · 响应上限{' '}
+            {b.blackbox_policy?.max_response_bytes ?? 2000000} 字节 · 超时{' '}
+            {b.blackbox_policy?.timeout_sec ?? 10} 秒。写操作零重试。
+          </p>
+        )}
+      </section>
+    )
   )
 }
