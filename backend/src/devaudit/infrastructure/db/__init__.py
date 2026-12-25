@@ -61,6 +61,7 @@ BOOL = {
     "selected",
     "overrides_requirement_expectation",
     "purged",
+    "redacted",
 }
 
 

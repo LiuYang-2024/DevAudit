@@ -57,6 +57,20 @@ SAFE_META_KEYS = frozenset(
         "graph_rag_enabled",
         "is_auth_guard",
         "comparable",
+        "linter_enabled",
+        "capture_screenshots",
+        "independent_prompt",
+        "e2e_available",
+        "e2e_enabled",
+        "confirm_e2e",
+        "redacted",
+        "conflict_detected",
+        "evidence_verified",
+        "cross_verify_enabled",
+        "available",
+        "total_tokens",
+        "prompt_tokens",
+        "completion_tokens",
     }
 )
 

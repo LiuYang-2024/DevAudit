@@ -63,20 +63,47 @@ def demo(root):
                 sys.modules.pop(key, None)
 
 
+def _load_ui_e2e_app(root, roles_provider):
+    ui_path = root / "ui_e2e.py"
+    name = "demo_ui_" + uuid4().hex
+    spec = importlib.util.spec_from_file_location(name, ui_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod.create_ui_app(roles_provider)
+
+
 @contextmanager
-def lab(root, *, teaching_pages=False):
+def lab(root, *, teaching_pages=False, teaching_e2e=False):
     with demo(root) as target:
         target.app.state.teaching_pages = teaching_pages
         target.app.state.pages = []
+        ui_requests = []
+        served_app = target.app
+        if teaching_e2e:
+            ui_app = _load_ui_e2e_app(root, lambda: target.app.state.roles)
+            ui_requests = ui_app.state.requests
+            base_app = target.app
+
+            async def combined_app(scope, receive, send):
+                if scope.get("type") == "http" and str(scope.get("path", "")).startswith("/ui/"):
+                    await ui_app(scope, receive, send)
+                else:
+                    await base_app(scope, receive, send)
+
+            served_app = combined_app
+
         mock = FastAPI()
         state = SimpleNamespace(
             pages=target.app.state.pages,
             keys=target.keys,
             requests=target.requests,
+            ui_requests=ui_requests,
             model_calls=[],
             embedding_calls=[],
             authenticated=[],
             reply={"candidates": []},
+            cross_verify_reply=None,
             model_key=uuid4().hex,
         )
 
@@ -115,38 +142,108 @@ def lab(root, *, teaching_pages=False):
                 request.headers.get("authorization") == "Bearer " + state.model_key
                 or request.headers.get("x-goog-api-key") == state.model_key
             )
-            reply = state.reply
-            if reply is None:
-                # Exercise a non-empty citation selected from the actual packet, never the gold file.
-                fragments = json.loads(packet["messages"][0]["content"])["fragments"]
-                route = next(x for x in fragments if "symbol" in x)
-                reply = {
-                    "candidates": [
-                        dict(
-                            title="核对路由声明",
-                            category="unverified",
-                            severity="Info",
-                            rationale="仅凭符号无法证明运行时策略",
-                            fix="结合实跑报文复核",
-                            citations=[
-                                dict(
-                                    kind="code",
-                                    operation=route["operation"],
-                                    file=route["file"],
-                                    line=route["start"],
-                                    quoted_excerpt=route["symbol"],
-                                    claim="declaration",
-                                )
-                            ],
-                        )
-                    ]
-                }
-            content = reply if isinstance(reply, str) else canonical(reply)
+            prompt_text = ""
             if "contents" in packet:
-                return {"candidates": [{"content": {"parts": [{"text": content}]}}]}
-            if "format" in packet:
-                return {"message": {"content": content}}
-            return {"choices": [{"message": {"content": content}}]}
+                prompt_text = packet["contents"][0]["parts"][0]["text"]
+            elif "messages" in packet:
+                prompt_text = packet["messages"][0]["content"]
+            parsed_prompt = None
+            try:
+                parsed_prompt = json.loads(prompt_text)
+            except Exception:
+                parsed_prompt = None
+            is_cv = isinstance(parsed_prompt, dict) and parsed_prompt.get("node_type") == "cross_verify" and "CrossVerify" in str(parsed_prompt.get("schema") or "")
 
-        with loopback(target.app) as state.url, loopback(mock) as state.model_url:
+            if is_cv and state.cross_verify_reply is not None:
+                reply = state.cross_verify_reply
+            elif is_cv and state.reply is None:
+                fragments = parsed_prompt.get("fragments") or []
+                route = next(
+                    (
+                        x
+                        for x in fragments
+                        if "symbol" in x and x.get("operation") == "GET /reports/export"
+                    ),
+                    next((x for x in fragments if "symbol" in x), None),
+                )
+                reply = {
+                    "items": [
+                        {
+                            "target_operation": route["operation"],
+                            "req_id": "REQ-003",
+                            "stance": "challenge",
+                            "category": "impl_defect",
+                            "severity": "High",
+                            "rationale": "独立反证复核：路由实现未见管理员角色守卫，建议结合动态测试核实",
+                            "fix": "核对管理员鉴权依赖与 403 契约",
+                            "citations": [
+                                {
+                                    "kind": "code",
+                                    "operation": route["operation"],
+                                    "file": route["file"],
+                                    "line": route["start"],
+                                    "quoted_excerpt": route["symbol"],
+                                    "claim": "declaration",
+                                }
+                            ],
+                        }
+                    ]
+                    if route
+                    else []
+                }
+            else:
+                reply = state.reply
+                if reply is None:
+                    # Exercise a non-empty citation selected from the actual packet, never the gold file.
+                    fragments = json.loads(prompt_text)["fragments"]
+                    route = next(x for x in fragments if "symbol" in x)
+                    reply = {
+                        "candidates": [
+                            dict(
+                                title="核对路由声明",
+                                category="unverified",
+                                severity="Info",
+                                rationale="仅凭符号无法证明运行时策略",
+                                fix="结合实跑报文复核",
+                                citations=[
+                                    dict(
+                                        kind="code",
+                                        operation=route["operation"],
+                                        file=route["file"],
+                                        line=route["start"],
+                                        quoted_excerpt=route["symbol"],
+                                        claim="declaration",
+                                    )
+                                ],
+                            )
+                        ]
+                    }
+            content = reply if isinstance(reply, str) else canonical(reply)
+            pt = max(1, len(prompt_text) // 4)
+            ct = max(1, len(content) // 4)
+            if "contents" in packet:
+                return {
+                    "candidates": [{"content": {"parts": [{"text": content}]}}],
+                    "usageMetadata": {
+                        "promptTokenCount": pt,
+                        "candidatesTokenCount": ct,
+                        "totalTokenCount": pt + ct,
+                    },
+                }
+            if "format" in packet:
+                return {
+                    "message": {"content": content},
+                    "prompt_eval_count": pt,
+                    "eval_count": ct,
+                }
+            return {
+                "choices": [{"message": {"content": content}}],
+                "usage": {
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "total_tokens": pt + ct,
+                },
+            }
+
+        with loopback(served_app) as state.url, loopback(mock) as state.model_url:
             yield state

@@ -6,7 +6,7 @@ from .base import Context, now, pick, uid
 from .schema import FINAL, Profile
 
 PROJECT = "name mode environment strict_offline strong_build_check description"
-INPUT = "manual_api_doc_path version_ref source_dir requirements_path openapi_ref contract_rules_path arch_doc_path test_records_path base_url ai_profile_id confirm_remote confirm_prod"
+INPUT = "manual_api_doc_path version_ref source_dir requirements_path openapi_ref contract_rules_path arch_doc_path linter_config_path test_records_path frontend_url base_url ai_profile_id confirm_remote confirm_prod"
 ARRAYS = [
     "exclude_globs",
     "allowed_methods",
@@ -45,6 +45,46 @@ DEFAULT_RETRIEVAL = {
     "graph_rag_enabled": False,
     "top_k": 5,
 }
+DEFAULT_E2E = {
+    "enabled": False,
+    "routes": [],
+    "login_flow": None,
+    "capture_screenshots": True,
+    "timeout_sec": 15,
+}
+DEFAULT_CROSS_VERIFY = {
+    "enabled": False,
+    "independent_prompt": True,
+    "max_candidates": 16,
+}
+
+
+def encode_m3_config(c):
+    linter_enabled = bool(c.get("linter_enabled", False))
+    e2e_cfg = c.get("e2e_config") or DEFAULT_E2E
+    cv_cfg = c.get("cross_verify_config") or DEFAULT_CROSS_VERIFY
+    if (
+        not linter_enabled
+        and e2e_cfg == DEFAULT_E2E
+        and cv_cfg == DEFAULT_CROSS_VERIFY
+    ):
+        return None
+    return {
+        "linter_enabled": linter_enabled,
+        "e2e_config": e2e_cfg,
+        "cross_verify_config": cv_cfg,
+    }
+
+
+def decode_m3_config(raw):
+    data = raw if isinstance(raw, dict) else {}
+    return {
+        "linter_enabled": bool(data.get("linter_enabled", False)),
+        "e2e_config": dict(DEFAULT_E2E, **(data.get("e2e_config") or {})),
+        "cross_verify_config": dict(
+            DEFAULT_CROSS_VERIFY, **(data.get("cross_verify_config") or {})
+        ),
+    }
 
 
 def referenced(b, mid):
@@ -76,6 +116,7 @@ class Projects(Context):
         effective = dict.fromkeys(NODES)
         models = {}
         rcfg = c.get("retrieval_config") or DEFAULT_RETRIEVAL
+        cv_enabled = bool((c.get("cross_verify_config") or {}).get("enabled", False))
         for node in NODES:
             if node == "embedding":
                 mid = routes["embedding"]
@@ -123,9 +164,11 @@ class Projects(Context):
                 stamp = self.transport.validate(m, c["strict_offline"])
                 if stamp:
                     m["fingerprint"] = stamp
-            if (
-                c["ai_profile_id"]
-                and (node == "alignment" or group or override)
+            if c["ai_profile_id"] and (
+                node == "alignment"
+                or group
+                or override
+                or (node == "cross_verify" and cv_enabled)
             ):
                 effective[node] = mid
                 if m["secret_ref"]:
@@ -175,6 +218,7 @@ class Projects(Context):
             blocking_policy=project["blocking_policy_json"],
             retrieval_config=inputs.get("retrieval_config_json")
             or DEFAULT_RETRIEVAL.copy(),
+            **decode_m3_config(inputs.get("m3_config_json")),
             ai_provider_mode=self.profile(tx, c["ai_profile_id"])["provider_mode"]
             if c["ai_profile_id"]
             else "disabled",
@@ -264,7 +308,12 @@ class Projects(Context):
             values = (
                 pick(c, INPUT)
                 | {column(k): c[k] for k in ARRAYS}
-                | {"retrieval_config_json": c.get("retrieval_config", DEFAULT_RETRIEVAL)}
+                | {
+                    "retrieval_config_json": c.get(
+                        "retrieval_config", DEFAULT_RETRIEVAL
+                    ),
+                    "m3_config_json": encode_m3_config(c),
+                }
             )
             if new:
                 tx.insert(

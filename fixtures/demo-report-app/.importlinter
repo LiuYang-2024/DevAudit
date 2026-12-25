@@ -8,3 +8,12 @@ layers =
     src.api
     src.service
     src.repo
+
+[importlinter:contract:no_direct_repo]
+name = API must not import repo directly
+type = forbidden
+source_modules =
+    src.api
+forbidden_modules =
+    src.repo
+allow_indirect_imports = False

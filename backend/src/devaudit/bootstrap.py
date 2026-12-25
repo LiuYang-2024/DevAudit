@@ -6,8 +6,10 @@ from .api.http import create_api
 from .application.batches import Service
 from .domain.safety import Sanitizer, digest
 from .infrastructure.db import Store, migrate
+from .infrastructure.e2e import PlaywrightE2ERunner
 from .infrastructure.graph import NetworkXGraphEngine
 from .infrastructure.lab import lab
+from .infrastructure.linter import StaticLinter
 from .infrastructure.local import LocalInputs
 from .infrastructure.outbound import OpenAICompatAdapter
 from .infrastructure.syntax import ASTChunker
@@ -36,11 +38,15 @@ def service_for(root, database, schedule, threshold=2, *, initialize=True):
         threshold,
         chunker=ASTChunker(),
         graph_engine=NetworkXGraphEngine(),
+        linter=StaticLinter(),
+        e2e_runner=PlaywrightE2ERunner(database.resolve().parent / "artifacts"),
     )
 
     suite = Path(__file__).resolve().parents[3] / "fixtures" / "demo-report-app"
     service.suite_inputs = LocalInputs(suite, cleaner)
-    service.open_lab = lambda extended: lab(suite, teaching_pages=extended)
+    service.open_lab = lambda extended, teaching_e2e=False: lab(
+        suite, teaching_pages=extended, teaching_e2e=teaching_e2e
+    )
     return service
 
 

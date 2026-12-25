@@ -78,6 +78,105 @@ class RetrievalConfig(Input):
     top_k: Annotated[int, Field(ge=1, le=20)] = 5
 
 
+CSS_SELECTOR_RE = re.compile(r'^[A-Za-z0-9_#.\-\[\]="\'\s:>~+]+$')
+SENSITIVE_SELECTOR_RE = re.compile(
+    r"(?i)(?:password|passwd|secret|token|cookie|authorization|api[-_]?key)[\"']?\s*[:=]"
+)
+ROUTE_PATH_RE = re.compile(r"^/[^\s\\?#%\x00-\x1f]*$")
+
+
+def _validate_css_selector(sel: str):
+    require(
+        bool(CSS_SELECTOR_RE.fullmatch(sel)) and not SENSITIVE_SELECTOR_RE.search(sel),
+        "INVALID_INPUT",
+        400,
+        "CSS 选择器不符合安全子集约束",
+    )
+
+
+def _validate_route_path(path: str):
+    require(
+        bool(ROUTE_PATH_RE.fullmatch(path))
+        and not path.startswith("//")
+        and ".." not in path.split("/"),
+        "INVALID_INPUT",
+        400,
+        "页面路由路径不合法",
+    )
+
+
+class E2ERouteSpec(Input):
+    path: S
+    label: S
+    requires_auth: bool = False
+    role: S | None = None
+    expected_text: S | None = None
+
+    @model_validator(mode="after")
+    def valid(self):
+        _validate_route_path(self.path)
+        return self
+
+
+class E2ELoginSpec(Input):
+    login_path: S
+    account_label: S
+    role: S
+    username_selector: S
+    pass_field_selector: S
+    submit_selector: S
+    success_path_prefix: S
+
+    @model_validator(mode="after")
+    def valid(self):
+        _validate_route_path(self.login_path)
+        _validate_route_path(self.success_path_prefix)
+        require(self.role.casefold() != "anonymous")
+        _validate_css_selector(self.username_selector)
+        _validate_css_selector(self.pass_field_selector)
+        _validate_css_selector(self.submit_selector)
+        return self
+
+
+class E2EConfig(Input):
+    enabled: bool = False
+    routes: Annotated[list[E2ERouteSpec], Field(max_length=8)] = []
+    login_flow: E2ELoginSpec | None = None
+    capture_screenshots: bool = True
+    timeout_sec: Annotated[int, Field(ge=5, le=60)] = 15
+
+
+class CrossVerifyConfig(Input):
+    enabled: bool = False
+    independent_prompt: bool = True
+    max_candidates: Annotated[int, Field(ge=1, le=32)] = 16
+
+
+class CrossVerifyItem(Input):
+    """Cross-verify opinions physically forbid verdict/pass/fail_confirmed/is_blocking fields."""
+
+    target_operation: S | None = None
+    target_checkpoint: S | None = None
+    req_id: S | None = None
+    stance: Literal["agree", "challenge", "supplement"]
+    category: Category
+    severity: Severity
+    citations: Annotated[list[Citation], Field(min_length=1, max_length=8)]
+    rationale: S
+    fix: S
+
+
+class CrossVerifyOutput(Input):
+    items: Annotated[list[CrossVerifyItem], Field(max_length=32)]
+
+
+class AgentCrossVerifyOutput(Input):
+    version: Literal["0.3"]
+    task_id: ID
+    node_type: Literal["cross_verify"]
+    items: Annotated[list[CrossVerifyItem], Field(max_length=32)]
+
+
 class Sample(Input):
     method: Method
     path: Annotated[S, Field(pattern=r"^/")]
@@ -155,6 +254,11 @@ class Config(Input):
     ] = "disabled"
     ai_profile_id: ID | None = None
     retrieval_config: RetrievalConfig = RetrievalConfig()
+    linter_config_path: S | None = None
+    linter_enabled: bool = False
+    frontend_url: S | None = None
+    e2e_config: E2EConfig = E2EConfig()
+    cross_verify_config: CrossVerifyConfig = CrossVerifyConfig()
 
     @model_validator(mode="after")
     def valid(self):
@@ -169,6 +273,56 @@ class Config(Input):
                 400,
                 "黑盒或无源码目录不支持启用 Code RAG",
             )
+        if self.linter_enabled:
+            require(
+                self.mode != "blackbox" and bool(self.source_dir),
+                "PROJECT_POLICY_VIOLATION",
+                400,
+                "无源码目录不支持启用分层检查",
+            )
+            require(
+                bool(self.linter_config_path),
+                "INVALID_INPUT",
+                400,
+                "启用分层检查必须指定 .importlinter 配置文件相对路径",
+            )
+        if self.e2e_config.enabled:
+            require(
+                self.mode != "static_only",
+                "PROJECT_POLICY_VIOLATION",
+                400,
+                "仅静态模式不支持启用前端 E2E 探测",
+            )
+            if self.environment == "prod":
+                require(
+                    self.e2e_config.login_flow is None,
+                    "PROJECT_POLICY_VIOLATION",
+                    400,
+                    "生产环境禁止表单登录提交类探测",
+                )
+            known_roles = {a.role for a in self.auth_profiles}
+            if self.e2e_config.login_flow is not None:
+                require(
+                    self.e2e_config.login_flow.role in known_roles,
+                    "INVALID_INPUT",
+                    400,
+                    "login_flow 角色必须在 auth_profiles 中声明",
+                )
+            for rt in self.e2e_config.routes:
+                if rt.role and rt.role.casefold() != "anonymous":
+                    require(
+                        rt.role in known_roles,
+                        "INVALID_INPUT",
+                        400,
+                        "E2E 路由角色必须在 auth_profiles 中声明",
+                    )
+        if self.cross_verify_config.enabled:
+            require(
+                self.ai_provider_mode != "disabled",
+                "PROJECT_POLICY_VIOLATION",
+                400,
+                "启用多 Agent 交叉验证需先启用模型配置",
+            )
         if self.mode == "static_only":
             require(
                 not self.model_fields_set.intersection(
@@ -179,7 +333,8 @@ class Config(Input):
                         "scoped_samples",
                         "auth_profiles",
                     }
-                ),
+                )
+                and self.frontend_url is None,
                 "PROJECT_POLICY_VIOLATION",
             )
             self.allowed_methods = []
@@ -358,6 +513,8 @@ class SavePlan(Input):
     cases: list[Edit]
     fuzz_enabled: bool = False
     confirm_readonly_export: bool = False
+    e2e_enabled: bool = False
+    e2e_probe_ids: list[ID] | None = None
 
 
 class Resume(Cancel):
@@ -366,6 +523,7 @@ class Resume(Cancel):
     plan_digest: Digest | None = None
     confirm_fuzz: bool = False
     confirm_mutating: bool = False
+    confirm_e2e: bool = False
 
     @model_validator(mode="after")
     def valid(self):
@@ -420,7 +578,7 @@ class GraphQuery(Input):
     req_id: S | None = None
 
 
-Experiment = Literal["E0-static", "E0", "E1", "E1b", "E2", "E3"]
+Experiment = Literal["E0-static", "E0", "E1", "E1b", "E2", "E3", "E4"]
 
 
 class Evaluation(Input):

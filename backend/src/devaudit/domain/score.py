@@ -209,3 +209,76 @@ def score_m2(
         "rag_fp_suppression_rate": {"numerator": fp_num, "denominator": fp_den},
     }
     return {"m2_metrics": m2_metrics, "m2_breakdown": m2_breakdown}
+
+
+def score_m3(
+    layer_results,
+    e2e_results,
+    cv_conflict_results,
+    cv_cap_results,
+    *,
+    e2e_enabled=True,
+):
+    """Non-circular M3 ablation metrics with explicit numerator/denominator and zero composite score."""
+    lv_num = sum(1 for r in layer_results if r.get("hit"))
+    lv_den = len(layer_results)
+
+    if e2e_enabled:
+        e2e_num = sum(1 for r in e2e_results if r.get("hit"))
+        e2e_den = len(e2e_results)
+    else:
+        e2e_num = e2e_den = 0
+
+    cv_conf_num = sum(1 for r in cv_conflict_results if r.get("hit"))
+    cv_conf_den = len(cv_conflict_results)
+
+    cv_cap_num = sum(1 for r in cv_cap_results if r.get("compliant"))
+    cv_cap_den = len(cv_cap_results)
+
+    m3_metrics = {
+        "layer_violation_recall": rate(lv_num, lv_den),
+        "e2e_defect_capture_rate": rate(e2e_num, e2e_den),
+        "cross_verify_conflict_recall": rate(cv_conf_num, cv_conf_den),
+        "cross_verify_cap_compliance_rate": rate(cv_cap_num, cv_cap_den),
+    }
+    m3_breakdown = {
+        "layer_violation_recall": {"numerator": lv_num, "denominator": lv_den},
+        "e2e_defect_capture_rate": {"numerator": e2e_num, "denominator": e2e_den},
+        "cross_verify_conflict_recall": {
+            "numerator": cv_conf_num,
+            "denominator": cv_conf_den,
+        },
+        "cross_verify_cap_compliance_rate": {
+            "numerator": cv_cap_num,
+            "denominator": cv_cap_den,
+        },
+    }
+    return {"m3_metrics": m3_metrics, "m3_breakdown": m3_breakdown}
+
+
+def cost_comparison(
+    *,
+    alignment_calls=0,
+    cross_verify_calls=0,
+    prompt_tokens=None,
+    completion_tokens=None,
+    total_tokens=None,
+    token_source="unavailable",
+    extra_findings_count=0,
+):
+    """Honest token and call-cost quantification; never fabricate missing token counts."""
+    total_calls = int(alignment_calls) + int(cross_verify_calls)
+    if total_tokens is None or extra_findings_count <= 0:
+        tokens_per_extra = None
+    else:
+        tokens_per_extra = round(total_tokens / extra_findings_count, 2)
+    return {
+        "total_ai_calls": total_calls,
+        "alignment_calls": int(alignment_calls),
+        "cross_verify_calls": int(cross_verify_calls),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "token_source": token_source if total_tokens is not None else "unavailable",
+        "tokens_per_extra_finding": tokens_per_extra,
+    }

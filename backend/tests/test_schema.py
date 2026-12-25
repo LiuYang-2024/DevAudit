@@ -20,9 +20,14 @@ def test_migration(env):
                     "select name,sql from sqlite_master where type='index' and sql is not null"
                 )
             )
-            assert len(tables) == 18 and len(indexes) == 21
+            assert len(tables) == 19 and len(indexes) == 23
             assert "code_chunks" in tables and "batch_graphs" in tables
-            assert "code_rag" in tables["findings"] and "graph_rag" in tables["findings"]
+            assert "e2e_artifacts" in tables
+            assert (
+                "code_rag" in tables["findings"]
+                and "graph_rag" in tables["findings"]
+                and "cross_verify" in tables["findings"]
+            )
             assert "not_applicable" in tables["test_cases"]
             assert "resolve_unknown_outcome" in tables["human_reviews"]
             assert "attempt_id" in {

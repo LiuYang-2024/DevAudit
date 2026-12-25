@@ -83,7 +83,7 @@ def test_m2_upgrade_constraints_and_downgrade(tmp_path, populated):
             prior = inventory(db)
             before = contents(db, prior)
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "003_m2")
 
     for _ in range(2):
         with closing(sqlite3.connect(dbfile)) as db:
@@ -189,7 +189,7 @@ def test_m2_upgrade_constraints_and_downgrade(tmp_path, populated):
             assert db.execute("select count(*) from human_reviews").fetchone() == (1,)
 
         # Upgrade again, insert hot M2 data, and verify downgrade is blocked
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "003_m2")
         with closing(sqlite3.connect(dbfile)) as db:
             db.execute("pragma foreign_keys=ON")
             db.execute(

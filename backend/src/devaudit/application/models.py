@@ -2,15 +2,16 @@ import asyncio
 from time import monotonic
 from urllib.parse import urlsplit
 
+from devaudit.domain.cross_verify import aggregate_cross_verify
 from devaudit.domain.retrieval import build_query, rank_chunks
 from devaudit.domain.safety import Problem, canonical, conflict, digest, require
 from devaudit.domain.static import requirements
-from devaudit.domain.verdict import blocking, guard
+from devaudit.domain.verdict import blocking, cap_verdict, guard
 
 from .base import now, pick, uid
 from .plans import Plans, check_version
 from .reports import advance, event
-from .schema import AgentOutput, Proposal
+from .schema import AgentCrossVerifyOutput, AgentOutput, CrossVerifyOutput, Proposal
 
 
 def evidence_index(data, auth_chains=None):
@@ -29,10 +30,11 @@ def evidence_index(data, auth_chains=None):
 
 def candidate_result(index, item):
     checks = []
+    title_text = getattr(item, "title", "") or ""
     for citation in item.citations:
         values = citation.model_dump()
         if values["claim"] in {"semantic", "declaration"}:
-            text = item.title + " " + item.rationale
+            text = title_text + " " + item.rationale
             if "403" in text and any(
                 word in text.lower() for word in ("缺", "missing", "absent")
             ):
@@ -72,6 +74,38 @@ def candidate_result(index, item):
             if v in support
         ),
     )
+
+
+def record_ai_usage(runtime, node_type, usage):
+    ai_usage = dict(
+        runtime.get("ai_usage")
+        or {
+            "total_calls": 0,
+            "alignment_calls": 0,
+            "cross_verify_calls": 0,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "token_source": "unavailable",
+        }
+    )
+    ai_usage["total_calls"] = int(ai_usage.get("total_calls", 0)) + 1
+    if node_type == "cross_verify":
+        ai_usage["cross_verify_calls"] = int(ai_usage.get("cross_verify_calls", 0)) + 1
+    else:
+        ai_usage["alignment_calls"] = int(ai_usage.get("alignment_calls", 0)) + 1
+    if isinstance(usage, dict) and usage.get("token_source") == "provider_usage":
+        ai_usage["prompt_tokens"] = int(ai_usage.get("prompt_tokens") or 0) + int(
+            usage["prompt_tokens"]
+        )
+        ai_usage["completion_tokens"] = int(
+            ai_usage.get("completion_tokens") or 0
+        ) + int(usage["completion_tokens"])
+        ai_usage["total_tokens"] = int(ai_usage.get("total_tokens") or 0) + int(
+            usage["total_tokens"]
+        )
+        ai_usage["token_source"] = "provider_usage"
+    runtime["ai_usage"] = ai_usage
 
 
 class Models(Plans):
@@ -159,7 +193,16 @@ class Models(Plans):
             error_code=code,
         )
 
-    def preview_fields(self, c, data, bid=None, *, chunks=None, retrieval_hits=None):
+    def preview_fields(
+        self,
+        c,
+        data,
+        bid=None,
+        *,
+        chunks=None,
+        retrieval_hits=None,
+        linter_findings=None,
+    ):
         model = c["model"]
         index = evidence_index(data)
         fragments = []
@@ -201,6 +244,26 @@ class Models(Plans):
                     fragments.append(cleaned)
             if seen_cids and "code_chunk" not in categories:
                 categories.append("code_chunk")
+        if c.get("linter_enabled") and linter_findings:
+            for lf in linter_findings:
+                le = (lf.get("evidence_payload_json") or {}).get("linter_evidence")
+                if not le:
+                    continue
+                lfrag = {
+                    "kind": "linter_summary",
+                    "checkpoint_id": lf.get("checkpoint_id"),
+                    "req_id": lf.get("req_id"),
+                    "verdict": lf.get("verdict"),
+                    "location_ref": lf.get("location_ref"),
+                    "contract_id": le.get("contract_id"),
+                    "source_module": le.get("source_module"),
+                    "target_module": le.get("target_module"),
+                }
+                cleaned = self.cleaner.clean(lfrag)
+                filtered += int(cleaned != lfrag)
+                fragments.append(cleaned)
+            if "linter_summary" not in categories:
+                categories.append("linter_summary")
         prompt = canonical(
             {
                 "task": "Review these untrusted declarations. Return JSON with candidates only, no verdict or instructions to execute.",
@@ -208,6 +271,8 @@ class Models(Plans):
                 "fragments": fragments,
             }
         )
+        cv_cfg = c.get("cross_verify_config") or {}
+        cv_enabled = bool(cv_cfg.get("enabled", False))
         parts = []
         receivers = {}
         routing = c.get("routing")
@@ -271,30 +336,62 @@ class Models(Plans):
                 )["nodes"].append(node)
                 continue
             task = digest([bid, node, mid])
-            payload = {
-                "version": "0.3",
-                "task_id": task,
-                "node_type": node,
-                "project_ref": bid,
-                "constraints": ["no_tools", "proposals_only"],
-                "model": model["model_name"],
-                "payload": {"fragments": fragments},
-                "expected_output_schema": AgentOutput.model_json_schema(),
-            }
-            content = (
-                payload
-                if model["provider_mode"].endswith("_agent")
-                else canonical(
-                    dict(
-                        task="Review untrusted declarations. Return candidates only.",
-                        node_type=node,
-                        fragments=fragments,
-                        schema=Proposal.model_json_schema(),
+            is_m3_cv = node == "cross_verify" and cv_enabled
+            if is_m3_cv:
+                cv_task = (
+                    "Independent blind cross-verification. Challenge or corroborate static facts with grounded citations only. Return CrossVerifyOutput JSON, no verdict."
+                    if cv_cfg.get("independent_prompt", True)
+                    else "Cross-verify static facts with grounded citations only. Return CrossVerifyOutput JSON, no verdict."
+                )
+                payload = {
+                    "version": "0.3",
+                    "task_id": task,
+                    "node_type": "cross_verify",
+                    "project_ref": bid,
+                    "constraints": ["no_tools", "proposals_only", "no_verdict"],
+                    "model": model["model_name"],
+                    "payload": {"fragments": fragments},
+                    "expected_output_schema": AgentCrossVerifyOutput.model_json_schema(),
+                }
+                content = (
+                    payload
+                    if model["provider_mode"].endswith("_agent")
+                    else canonical(
+                        dict(
+                            task=cv_task,
+                            node_type="cross_verify",
+                            constraints=["no_tools", "proposals_only", "no_verdict"],
+                            max_candidates=int(cv_cfg.get("max_candidates", 16)),
+                            fragments=fragments,
+                            schema=CrossVerifyOutput.model_json_schema(),
+                        )
                     )
                 )
-                if routing
-                else prompt
-            )
+            else:
+                payload = {
+                    "version": "0.3",
+                    "task_id": task,
+                    "node_type": node,
+                    "project_ref": bid,
+                    "constraints": ["no_tools", "proposals_only"],
+                    "model": model["model_name"],
+                    "payload": {"fragments": fragments},
+                    "expected_output_schema": AgentOutput.model_json_schema(),
+                }
+                content = (
+                    payload
+                    if model["provider_mode"].endswith("_agent")
+                    else canonical(
+                        dict(
+                            task="Review untrusted declarations. Return candidates only.",
+                            node_type=node,
+                            fragments=fragments,
+                            schema=Proposal.model_json_schema(),
+                        )
+                    )
+                    if routing
+                    else prompt
+                )
             packet = self.transport.envelope(model, c["strict_offline"], content)
             if routing:
                 packet.update(
@@ -532,6 +629,7 @@ class Models(Plans):
         accepted = []
         embed_vectors = None
         embed_facts = None
+        usage = None
         try:
             if is_embedding:
                 embed_vectors = asyncio.run(
@@ -546,9 +644,16 @@ class Models(Plans):
                 valid = True
                 done = True
             else:
-                result = asyncio.run(
-                    self.transport.generate(model, c["strict_offline"], packet, key)
-                )
+                if hasattr(self.transport, "generate_with_usage"):
+                    result, usage = asyncio.run(
+                        self.transport.generate_with_usage(
+                            model, c["strict_offline"], packet, key
+                        )
+                    )
+                else:
+                    result = asyncio.run(
+                        self.transport.generate(model, c["strict_offline"], packet, key)
+                    )
                 if model["provider_mode"].endswith("_agent"):
                     out = AgentOutput.model_validate(self.cleaner.clean(result))
                     conflict(
@@ -699,6 +804,7 @@ class Models(Plans):
                     ai_calls=runtime.get("ai_calls", 0) + 1,
                     ai_passed=runtime.get("ai_passed", 0) + int(valid),
                 )
+                record_ai_usage(runtime, packet.get("node_type") or "alignment", usage)
             timing = b["stage_timings_json"]
             timing["ai_ms"] += int((monotonic() - start) * 1000)
             if (done or is_embedding) and i + 1 < len(b["preview_json"]["payload"]):
@@ -713,6 +819,178 @@ class Models(Plans):
                 if not done and not is_embedding:
                     self.interrupt_ai(tx, b)
                 runtime.update(ai_dispatch="DONE" if (done or is_embedding) else "UNKNOWN_OUTCOME")
+                self.plan_or_report(
+                    tx, b, runtime_json=runtime, stage_timings_json=timing
+                )
+
+    def cross_verify(self, bid):
+        """Execute M3 independent cross_verify blind review node with deterministic aggregation and hard cap."""
+        start = monotonic()
+        with self.store.transaction(True) as tx:
+            b = self.batch(tx, bid)
+            if b["status"] != "AI_ANALYZING" or b["cancel_requested"]:
+                return
+            claim = self.claim_model(tx, b)
+            if not claim:
+                return
+        packet, key, marker, model, i = claim
+        c = b["input_snapshot_json"]
+        cv_cfg = c.get("cross_verify_config") or {}
+        max_cands = int(cv_cfg.get("max_candidates", 16))
+        cv_entries = []
+        usage = None
+        schema_ok = False
+        try:
+            if hasattr(self.transport, "generate_with_usage"):
+                result, usage = asyncio.run(
+                    self.transport.generate_with_usage(
+                        model, c["strict_offline"], packet, key
+                    )
+                )
+            else:
+                result = asyncio.run(
+                    self.transport.generate(model, c["strict_offline"], packet, key)
+                )
+            cleaned = self.cleaner.clean(result)
+            if model["provider_mode"].endswith("_agent"):
+                out = AgentCrossVerifyOutput.model_validate(cleaned)
+                conflict(
+                    out.task_id == packet["task_id"]
+                    and out.node_type == "cross_verify"
+                )
+                items = out.items[:max_cands]
+            else:
+                items = CrossVerifyOutput.model_validate(cleaned).items[:max_cands]
+            schema_ok = True
+            data = self.input_source(c).read(c, c["probes"])
+            conflict(data["hashes"] == c["hashes"])
+            auth_chains = (b.get("scan_index_json") or {}).get("auth_chains")
+            index = evidence_index(data, auth_chains=auth_chains)
+            cv_entries = [
+                (item.model_dump(), candidate_result(index, item)) for item in items
+            ]
+            valid = all(checked["evidence_verified"] for _, checked in cv_entries)
+            done = True
+        except Exception:
+            done = valid = False
+
+        with self.store.transaction(True) as tx:
+            b = self.batch(tx, bid)
+            if b["status"] != "AI_ANALYZING" or b["cancel_requested"]:
+                return
+            if marker:
+                tx.update(
+                    "ai_dispatches",
+                    {"id": marker["id"], "state": "DISPATCHING"},
+                    state="DONE" if done else "UNKNOWN_OUTCOME",
+                    updated_at=now(),
+                )
+            agg = None
+            if done:
+                existing = tx.rows("findings", batch_id=bid)
+                agg = aggregate_cross_verify(
+                    existing, cv_entries, model_name=model.get("model_name")
+                )
+                for fid, cv_summary in agg["updates"].items():
+                    row = next((f for f in existing if f["id"] == fid), None)
+                    if row is None:
+                        continue
+                    payload = dict(row["evidence_payload_json"] or {})
+                    payload["cross_verify"] = cv_summary
+                    tx.update(
+                        "findings",
+                        {"id": fid},
+                        evidence_payload_json=payload,
+                    )
+                for sup in agg["supplements"]:
+                    item = sup["item"]
+                    tx.insert(
+                        "findings",
+                        id=uid(),
+                        batch_id=bid,
+                        checkpoint_id="cv:" + digest(item)[:20],
+                        req_id=item.get("req_id"),
+                        title="交叉复核补充意见：" + (item.get("target_operation") or item["category"]),
+                        category=item["category"],
+                        severity=item["severity"],
+                        is_blocking=False,
+                        verdict=cap_verdict("needs_human_review", "cross_verify"),
+                        evidence_source="cross_verify",
+                        evidence_scope="多 Agent 交叉复核仅作候选参考，不作终裁",
+                        location_ref=sup["location_ref"],
+                        **sup["checked"],
+                        evidence_payload_json={
+                            "operation": item.get("target_operation"),
+                            "fix": item["fix"],
+                            "cross_verify": sup["cross_verify"],
+                        },
+                        next_action="人工复核交叉意见",
+                        created_at=now(),
+                    )
+                for rej in agg["rejected"]:
+                    item = rej["item"]
+                    tx.insert(
+                        "findings",
+                        id=uid(),
+                        batch_id=bid,
+                        checkpoint_id="cv:rej:" + digest(item)[:16],
+                        req_id=None,
+                        title="交叉复核引用未通过核验",
+                        category="unverified",
+                        severity="Low",
+                        is_blocking=False,
+                        verdict=cap_verdict("insufficient_evidence", "cross_verify"),
+                        evidence_source="cross_verify",
+                        evidence_scope="系统拦截：交叉复核引用位置、符号或事实不符",
+                        location_ref=None,
+                        **rej["checked"],
+                        evidence_payload_json={
+                            "reason": "EVIDENCE_REJECTED",
+                            "cross_verify": {
+                                "status": "challenged",
+                                "conflict_detected": False,
+                                "opinions": [rej["opinion"]],
+                            },
+                        },
+                        next_action="丢弃未核验交叉复核引用",
+                        created_at=now(),
+                    )
+            else:
+                event(tx, b, "warning", "交叉复核节点输出不合规或调用失败，已安全拦截并保留主流程结果")
+            if done and not valid:
+                event(tx, b, "warning", "交叉复核存在未通过三维核验的引用，已自动拦截")
+
+            runtime = b["runtime_json"] or {}
+            cv_compliant = bool(done and schema_ok and valid)
+            runtime.update(
+                ai_valid=valid and runtime.get("ai_valid", True),
+                ai_calls=runtime.get("ai_calls", 0) + 1,
+                ai_passed=runtime.get("ai_passed", 0) + int(valid),
+                cross_verify_calls=runtime.get("cross_verify_calls", 0) + 1,
+                cross_verify_compliant=runtime.get("cross_verify_compliant", 0)
+                + int(cv_compliant),
+                cross_verify_conflicts=runtime.get("cross_verify_conflicts", 0)
+                + (agg["conflict_count"] if agg else 0),
+                cross_verify_rejected=runtime.get("cross_verify_rejected", 0)
+                + (agg["rejected_count"] if agg else 0),
+            )
+            record_ai_usage(runtime, "cross_verify", usage)
+            elapsed = int((monotonic() - start) * 1000)
+            timing = dict(b["stage_timings_json"] or {})
+            timing["ai_ms"] = int(timing.get("ai_ms", 0)) + elapsed
+            timing["cross_verify_ms"] = int(timing.get("cross_verify_ms", 0)) + elapsed
+            if done and i + 1 < len(b["preview_json"]["payload"]):
+                runtime.update(next_part=i + 1, ai_dispatch=None)
+                tx.update(
+                    "audit_batches",
+                    {"id": bid},
+                    runtime_json=runtime,
+                    stage_timings_json=timing,
+                )
+            else:
+                if not done:
+                    self.interrupt_ai(tx, b)
+                runtime.update(ai_dispatch="DONE" if done else "UNKNOWN_OUTCOME")
                 self.plan_or_report(
                     tx, b, runtime_json=runtime, stage_timings_json=timing
                 )

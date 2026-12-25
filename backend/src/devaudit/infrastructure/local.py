@@ -287,6 +287,23 @@ class LocalInputs:
         if c.get("base_url"):
             endpoint(c["base_url"], c["strict_offline"])
             c["base_url"] = c["base_url"].rstrip("/")
+        if c.get("frontend_url"):
+            endpoint(c["frontend_url"], c["strict_offline"])
+            c["frontend_url"] = c["frontend_url"].rstrip("/")
+        if c.get("linter_config_path"):
+            lpath = self.path(c["linter_config_path"], c["exclude_globs"])
+            require(
+                lpath.name == ".importlinter"
+                or lpath.suffix.lower() in {".importlinter", ".ini", ".cfg"},
+                UNSAFE,
+            )
+            raw_linter = self.bytes(c["linter_config_path"], c)
+            require(len(raw_linter) <= 262_144, UNSAFE)
+            try:
+                raw_linter.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise Problem(UNSAFE) from None
+            c["linter_config_path"] = "./" + lpath.relative_to(self.root).as_posix()
         for key in ("source_dir", *DOCUMENTS):
             name = c.get(key)
             if not name:
@@ -390,6 +407,12 @@ class LocalInputs:
                 raw = self.bytes(name, c)
                 hashes[field] = hashlib.sha256(raw).hexdigest()
                 docs[field] = raw.decode("utf-8-sig")
+        linter_config = None
+        if c.get("linter_enabled") and c.get("linter_config_path"):
+            raw_linter = self.bytes(c["linter_config_path"], c)
+            require(len(raw_linter) <= 262_144, UNSAFE)
+            hashes["linter_config_path"] = hashlib.sha256(raw_linter).hexdigest()
+            linter_config = raw_linter.decode("utf-8-sig")
         declared = probes.get("declared_openapi_probe")
         ref = c.get("openapi_ref")
         if remote(ref):
@@ -442,4 +465,5 @@ class LocalInputs:
             "manual": docs.get("manual_api_doc_path"),
             "history": docs.get("test_records_path", ""),
             "rules": rules,
+            "linter_config": linter_config,
         }

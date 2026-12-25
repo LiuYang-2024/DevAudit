@@ -18,15 +18,140 @@ def risk(case):
     )
 
 
+MAX_E2E_PROBES = 10
+
+
+def _slug(path):
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", path.strip("/")) or "root"
+    return cleaned[:48]
+
+
+def build_e2e_plan(service, c):
+    e2e_cfg = c.get("e2e_config") or {}
+    if not e2e_cfg.get("enabled"):
+        return None
+    probe_info = (
+        service.e2e_runner.probe()
+        if getattr(service, "e2e_runner", None)
+        else {"available": False, "reason": "E2E 执行器未配置", "browser": None}
+    )
+    target_url = (c.get("frontend_url") or c.get("base_url") or "").rstrip("/")
+    probes = []
+    seen_ids = set()
+    login_flow = e2e_cfg.get("login_flow")
+    if login_flow:
+        role = login_flow["role"]
+        pid = f"e2e_login_{_slug(role)}"
+        seen_ids.add(pid)
+        probes.append(
+            {
+                "probe_id": pid,
+                "kind": "login_check",
+                "label": f"登录主流程验证（{role}）",
+                "path": login_flow["login_path"],
+                "role": role,
+                "account_label": login_flow["account_label"],
+                "username_selector": login_flow["username_selector"],
+                "pass_field_selector": login_flow["pass_field_selector"],
+                "submit_selector": login_flow["submit_selector"],
+                "success_path_prefix": login_flow["success_path_prefix"],
+                "is_mutating": False,
+                "selected": False,
+            }
+        )
+    for rt in e2e_cfg.get("routes") or []:
+        if len(probes) >= MAX_E2E_PROBES:
+            break
+        role = rt.get("role") or "anonymous"
+        base_id = f"e2e_route_{_slug(rt['path'])}"
+        pid = base_id
+        idx = 2
+        while pid in seen_ids:
+            pid = f"{base_id}_{idx}"
+            idx += 1
+        seen_ids.add(pid)
+        probes.append(
+            {
+                "probe_id": pid,
+                "kind": "route_render",
+                "label": f"{rt['label']}（{role}）",
+                "path": rt["path"],
+                "role": role,
+                "requires_auth": bool(rt.get("requires_auth", False)),
+                "expected_text": rt.get("expected_text"),
+                "is_mutating": False,
+                "selected": False,
+            }
+        )
+    plan = {
+        "available": bool(probe_info.get("available")),
+        "enabled": False,
+        "target_url": target_url,
+        "max_probes": MAX_E2E_PROBES,
+        "reason": probe_info.get("reason"),
+        "probes": probes,
+    }
+    plan["e2e_digest"] = digest(
+        {
+            "target_url": target_url,
+            "enabled": False,
+            "probes": [
+                pick(p, "probe_id kind path role is_mutating selected")
+                for p in probes
+            ],
+        }
+    )
+    return plan
+
+
+def e2e_summary(e2e_plan):
+    if not e2e_plan:
+        return None
+    return {
+        "available": bool(e2e_plan.get("available")),
+        "enabled": bool(e2e_plan.get("enabled")),
+        "target_url": e2e_plan.get("target_url"),
+        "max_probes": int(e2e_plan.get("max_probes", MAX_E2E_PROBES)),
+        "e2e_digest": e2e_plan.get("e2e_digest"),
+        "reason": e2e_plan.get("reason"),
+        "probes": [
+            pick(p, "probe_id kind label path role is_mutating selected")
+            for p in (e2e_plan.get("probes") or [])
+        ],
+    }
+
+
+def missing_roles_e2e(service, b, e2e_plan):
+    if not e2e_plan or not e2e_plan.get("enabled"):
+        return []
+    missing = set()
+    for p in e2e_plan.get("probes") or []:
+        if not p.get("selected"):
+            continue
+        role = p.get("role")
+        if not role or role == "anonymous":
+            continue
+        auth = auth_for(b, role)
+        if auth and not service.vault.owns(
+            ("target", service.workspace, b["project_id"], role), auth["secret_ref"]
+        ):
+            missing.add(role)
+    return sorted(missing)
+
+
 def plan_digest(b, cases):
     policy = pick(
         b["input_snapshot_json"],
         "mode environment target_base_url allowed_methods auth_profiles strict_offline blocking_policy",
     )
     value = [policy, sorted(cases, key=lambda x: x["id"])]
-    extension = (b["runtime_json"] or {}).get("fuzz_plan", {})
+    runtime = b["runtime_json"] or {}
+    extension = runtime.get("fuzz_plan", {})
     if extension.get("enabled"):
         value.append(extension)
+    e2e_plan = runtime.get("e2e_plan") or {}
+    if e2e_plan.get("enabled"):
+        value.append({"e2e_plan": e2e_plan})
     return digest(value)
 
 
@@ -229,19 +354,25 @@ class Plans(Reports):
             b["plan_revision"] and b["status"] in {"WAITING_HUMAN", "REPORT_READY"}
         )
         rows = tx.rows("test_cases", batch_id=b["id"])
-        return dict(
+        runtime = b["runtime_json"] or {}
+        result = dict(
             batch_id=b["id"],
             **pick(b, "version plan_revision plan_digest"),
             fuzz=summary(b, rows),
             cases=[view_case(row) | {"yaml_raw": row["yaml_raw"]} for row in rows],
             **export_state(tx, b),
         )
+        if runtime.get("e2e_plan") is not None:
+            result["e2e"] = e2e_summary(runtime["e2e_plan"])
+        return result
 
     def gate(self, bid, key, op, request):
         body = request.model_dump()
-        for name in ("fuzz_enabled", "confirm_fuzz"):
+        for name in ("fuzz_enabled", "confirm_fuzz", "e2e_enabled", "confirm_e2e"):
             if not body.get(name):
                 body.pop(name, None)
+        if body.get("e2e_probe_ids") is None:
+            body.pop("e2e_probe_ids", None)
         # Validation is repeated under BEGIN IMMEDIATE, after replay lookup.
         for write in (False, True):
             with self.store.transaction(write) as tx:
@@ -256,7 +387,11 @@ class Plans(Reports):
                 if op == 17:
                     self.consent(tx, b, request, write)
                 elif op == 26 and request.action == "static_only_report":
-                    require(not request.confirm_fuzz, "PLAN_MODIFIED", 409)
+                    require(
+                        not request.confirm_fuzz and not request.confirm_e2e,
+                        "PLAN_MODIFIED",
+                        409,
+                    )
                     check_version(b, request)
                     if write:
                         approve(tx, b, request.action, [])
@@ -336,10 +471,62 @@ class Plans(Reports):
                                 finished_at=now(),
                             )
             extension = proposal(b, cases, request.fuzz_enabled)
-            if write:
-                b["runtime_json"] = (b["runtime_json"] or {}) | dict(
-                    fuzz_plan=extension
+            runtime = dict(b["runtime_json"] or {})
+            e2e_plan = runtime.get("e2e_plan")
+            if request.e2e_enabled:
+                require(
+                    e2e_plan is not None and e2e_plan.get("available"),
+                    "PROJECT_POLICY_VIOLATION",
+                    400,
+                    "当前环境或项目未启用可用 Playwright E2E 能力",
                 )
+                probes = [dict(p) for p in (e2e_plan.get("probes") or [])]
+                require(1 <= len(probes) <= MAX_E2E_PROBES, "PROJECT_POLICY_VIOLATION")
+                valid_ids = {p["probe_id"] for p in probes}
+                if request.e2e_probe_ids is not None:
+                    require(
+                        bool(request.e2e_probe_ids)
+                        and set(request.e2e_probe_ids) <= valid_ids
+                        and len(request.e2e_probe_ids) == len(set(request.e2e_probe_ids)),
+                        "INVALID_INPUT",
+                        400,
+                        "E2E 探针列表无效",
+                    )
+                    chosen_ids = set(request.e2e_probe_ids)
+                else:
+                    chosen_ids = valid_ids
+                for p in probes:
+                    require(not p.get("is_mutating"), "PROJECT_POLICY_VIOLATION")
+                    p["selected"] = p["probe_id"] in chosen_ids
+                updated_e2e = dict(e2e_plan, enabled=True, probes=probes)
+                updated_e2e["e2e_digest"] = digest(
+                    {
+                        "target_url": updated_e2e["target_url"],
+                        "enabled": True,
+                        "probes": [
+                            pick(p, "probe_id kind path role is_mutating selected")
+                            for p in probes
+                        ],
+                    }
+                )
+                runtime["e2e_plan"] = updated_e2e
+            elif e2e_plan is not None:
+                probes = [dict(p, selected=False) for p in (e2e_plan.get("probes") or [])]
+                updated_e2e = dict(e2e_plan, enabled=False, probes=probes)
+                updated_e2e["e2e_digest"] = digest(
+                    {
+                        "target_url": updated_e2e["target_url"],
+                        "enabled": False,
+                        "probes": [
+                            pick(p, "probe_id kind path role is_mutating selected")
+                            for p in probes
+                        ],
+                    }
+                )
+                runtime["e2e_plan"] = updated_e2e
+            if write:
+                runtime["fuzz_plan"] = extension
+                b["runtime_json"] = runtime
                 advance(
                     tx,
                     b,
@@ -364,17 +551,37 @@ class Plans(Reports):
             return
         check_version(b, request)
         selected = [c for c in cases if c["selected"]]
-        extension = (b["runtime_json"] or {}).get("fuzz_plan", {})
+        runtime = b["runtime_json"] or {}
+        extension = runtime.get("fuzz_plan", {})
+        e2e_plan = runtime.get("e2e_plan") or {}
         require(
             request.confirm_fuzz == extension.get("enabled", False),
+            "PLAN_MODIFIED",
+            409,
+        )
+        require(
+            request.confirm_e2e == bool(e2e_plan.get("enabled", False)),
             "PLAN_MODIFIED",
             409,
         )
         if request.confirm_fuzz:
             require(extension == proposal(b, cases, True), "PROJECT_POLICY_VIOLATION")
             require(not any(risk(x) for x in selected), "PROJECT_POLICY_VIOLATION")
+        selected_e2e = [
+            p for p in (e2e_plan.get("probes") or []) if p.get("selected")
+        ]
+        if request.confirm_e2e:
+            require(
+                e2e_plan.get("available")
+                and 1 <= len(selected_e2e) <= MAX_E2E_PROBES
+                and not any(p.get("is_mutating") for p in selected_e2e),
+                "PROJECT_POLICY_VIOLATION",
+            )
         check_policy(b, selected, request.confirm_mutating)
-        missing = missing_roles(self, b, selected)
+        missing = sorted(
+            set(missing_roles(self, b, selected))
+            | set(missing_roles_e2e(self, b, e2e_plan) if request.confirm_e2e else [])
+        )
         require(
             not missing,
             "SECRET_REAUTH_REQUIRED",
@@ -404,8 +611,9 @@ class Plans(Reports):
                 exec_status="PENDING",
             )
         if request.confirm_fuzz:
-            runtime = b["runtime_json"]
+            runtime = dict(b["runtime_json"] or {})
             runtime.setdefault("approved_plans", {})[aid] = extension
+            b["runtime_json"] = runtime
             tx.update("audit_batches", {"id": bid}, runtime_json=runtime)
             for sample in extension["samples"]:
                 cid = sample["case_id"]
@@ -421,6 +629,27 @@ class Plans(Reports):
                     is_mutating=False,
                     exec_status="PENDING",
                     assertion_details_json={"sample": sample},
+                )
+        if request.confirm_e2e:
+            runtime = dict(b["runtime_json"] or {})
+            runtime.setdefault("approved_e2e_plans", {})[aid] = e2e_plan
+            b["runtime_json"] = runtime
+            tx.update("audit_batches", {"id": bid}, runtime_json=runtime)
+            anchor_cid = selected[0]["id"]
+            for probe in selected_e2e:
+                tx.insert(
+                    "execution_attempts",
+                    id=uid(),
+                    batch_id=bid,
+                    test_case_id=anchor_cid,
+                    approval_id=aid,
+                    attempt_no=1
+                    + len(tx.rows("execution_attempts", test_case_id=anchor_cid)),
+                    runner="playwright",
+                    role=probe["role"],
+                    is_mutating=False,
+                    exec_status="PENDING",
+                    assertion_details_json={"e2e_probe": probe},
                 )
         self.leave_human(tx, b, "DYNAMIC_TESTING", "dynamic")
 

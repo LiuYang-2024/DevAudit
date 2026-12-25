@@ -5,12 +5,12 @@ from devaudit.application.base import SafeErrors
 from devaudit.domain.retrieval import build_query, rank_chunks
 from devaudit.domain.safety import Problem, canonical, conflict, digest, require
 from devaudit.domain.static import reconcile, requirements, sample_state
-from devaudit.domain.verdict import cap_verdict, manifest
+from devaudit.domain.verdict import blocking, cap_verdict, manifest
 
 from . import comparison, web
 from .base import now, pick, uid
 from .execution import Execution, settle_attempts
-from .plans import export_state, missing_roles, plan_digest, view_case
+from .plans import build_e2e_plan, export_state, missing_roles, missing_roles_e2e, plan_digest, view_case
 from .projects import DEFAULT_RETRIEVAL, profile_view
 from .reports import advance, attempts, counts, event, finding_views, report_view
 from .schema import ACTIVE, FINAL, READ
@@ -179,6 +179,17 @@ class Service(Execution):
                 "retrieval_mode": rcfg.get("retrieval_mode", "disabled"),
             },
             graph_ready=bool(tx.rows("batch_graphs", batch_id=bid)),
+            m3_config={
+                "linter_enabled": bool(c.get("linter_enabled", False)),
+                "e2e_enabled": bool((c.get("e2e_config") or {}).get("enabled", False)),
+                "cross_verify_enabled": bool(
+                    (c.get("cross_verify_config") or {}).get("enabled", False)
+                ),
+            },
+            e2e_available=bool(self.e2e_runner.probe().get("available"))
+            if getattr(self, "e2e_runner", None)
+            else False,
+            ai_usage=(b.get("runtime_json") or {}).get("ai_usage"),
         )
         result.update(export_state(tx, b))
         if b["status"] in {"WAITING_HUMAN", "DYNAMIC_TESTING"}:
@@ -189,9 +200,14 @@ class Service(Execution):
                     for a in tx.rows(
                         "execution_attempts", batch_id=bid, exec_status="PENDING"
                     )
+                    if a["runner"] != "playwright"
                 }
                 rows = [r for r in rows if r["id"] in ids]
-            roles = missing_roles(self, b, rows)
+            e2e_plan = (b.get("runtime_json") or {}).get("e2e_plan")
+            roles = sorted(
+                set(missing_roles(self, b, rows))
+                | set(missing_roles_e2e(self, b, e2e_plan))
+            )
             if roles:
                 result.update(missing_roles=roles, error_code="SECRET_REAUTH_REQUIRED")
         return result
@@ -328,8 +344,19 @@ class Service(Execution):
             model=model,
         )
         m2_active = frozen_rcfg["code_rag_enabled"] or frozen_rcfg["graph_rag_enabled"]
+        m3_active = bool(
+            c.get("linter_enabled")
+            or (c.get("e2e_config") or {}).get("enabled")
+            or (c.get("cross_verify_config") or {}).get("enabled")
+        )
         experiment = EXPERIMENT | {
-            "workflow_version": "v0.3-M2-frozen" if m2_active else "v0.3-M1b-frozen",
+            "workflow_version": (
+                "v0.3-M3-frozen"
+                if m3_active
+                else "v0.3-M2-frozen"
+                if m2_active
+                else "v0.3-M1b-frozen"
+            ),
             "routing": c["routing"],
             "node_models": {
                 n: pick(c["models"][m], "id provider_mode model_name fingerprint")
@@ -337,6 +364,14 @@ class Service(Execution):
                 if m
             },
             "retrieval_config": frozen_rcfg,
+            "m3_config": {
+                "linter_enabled": bool(c.get("linter_enabled", False)),
+                "linter_config_path": c.get("linter_config_path"),
+                "e2e_enabled": bool((c.get("e2e_config") or {}).get("enabled", False)),
+                "cross_verify_enabled": bool(
+                    (c.get("cross_verify_config") or {}).get("enabled", False)
+                ),
+            },
             "model_provider": c["ai_provider_mode"],
             "model_name": model.get("model_name"),
             "prompt_version": "s2.1" if model else None,
@@ -388,6 +423,152 @@ class Service(Execution):
         conflict(facts["hashes"] == c["hashes"])
         findings, plan, index = reconcile(facts, c)
         conflict(self.input_source(c).read(c, c["probes"])["hashes"] == c["hashes"])
+
+        linter_findings = []
+        linter_warnings = []
+        linter_ms = None
+        if c.get("linter_enabled") and getattr(self, "linter", None) and facts.get("linter_config") is not None:
+            l_start = monotonic()
+            lint_res = self.linter.check(
+                facts["linter_config"], facts["files"], c.get("source_dir")
+            )
+            linter_ms = int((monotonic() - l_start) * 1000)
+            req_map = requirements(facts["requirements"])
+            arch_by_file = {}
+            route_ops = (facts["routes"] or {}).get("operations") or {}
+            for rid_key, ritems in req_map.items():
+                for ritem in ritems:
+                    if ritem.get("scope") != "current" or "architecture" not in (
+                        ritem.get("checks") or []
+                    ):
+                        continue
+                    r_meta = route_ops.get(ritem["operation"])
+                    if r_meta and r_meta.get("file"):
+                        arch_by_file[r_meta["file"]] = (rid_key, ritem["operation"])
+            policy = c.get("blocking_policy") or {}
+            used_cp05 = False
+            for v in lint_res["violations"]:
+                matched_req, matched_op = arch_by_file.get(v["file"], (None, None))
+                file_lines = (facts["files"].get(v["file"]) or "").splitlines()
+                line_ok = 1 <= int(v["line"]) <= len(file_lines)
+                if matched_req and not used_cp05:
+                    cp_id = "CP-05"
+                    used_cp05 = True
+                else:
+                    cp_id = f"linter:{v['contract_id']}:{v['file']}:{v['line']}"
+                lf = dict(
+                    checkpoint_id=cp_id,
+                    req_id=matched_req,
+                    title=f"分层架构违规 · {v['contract_name']}",
+                    category="rule_violation",
+                    severity="High",
+                    is_blocking=blocking(policy, "High", "rule_violation"),
+                    verdict="fail_confirmed" if line_ok else "needs_human_review",
+                    evidence_source="deterministic_linter",
+                    evidence_scope="目标项目静态 AST 分层契约检查（零目标代码执行）",
+                    location_ref=f"{v['file']}:{v['line']}-{v['line']}",
+                    path_valid=line_ok,
+                    symbol_aligned=None,
+                    evidence_support="supported_by_fact" if line_ok else "unverified_semantic",
+                    evidence_verified=line_ok,
+                    evidence_payload_json={
+                        "check": "architecture",
+                        "operation": matched_op,
+                        "linter_evidence": v,
+                    },
+                    next_action="按分层契约调整模块导入路径",
+                )
+                findings.append(lf)
+                linter_findings.append(lf)
+            for sw in lint_res["security_warnings"]:
+                sf = dict(
+                    checkpoint_id=f"linter:security:{sw['contract_id']}",
+                    req_id=None,
+                    title="分层配置安全告警（已拒绝插件执行）",
+                    category="unverified",
+                    severity="High",
+                    is_blocking=False,
+                    verdict="needs_human_review",
+                    evidence_source="deterministic_linter",
+                    evidence_scope="目标 .importlinter 含受禁插件或非法键，已安全拦截",
+                    location_ref=c.get("linter_config_path"),
+                    path_valid=True,
+                    symbol_aligned=None,
+                    evidence_support="unverified_semantic",
+                    evidence_verified=True,
+                    evidence_payload_json={
+                        "check": "linter_security",
+                        "linter_evidence": sw,
+                    },
+                    next_action="移除自定义 contract_types 插件后重新检查",
+                )
+                findings.append(sf)
+                linter_findings.append(sf)
+                linter_warnings.append(sw["message"])
+            if lint_res["ignored_imports_count"] > 0:
+                msg = f"目标分层配置存在 {lint_res['ignored_imports_count']} 条 ignore_imports 豁免，已透明披露"
+                linter_warnings.append(msg)
+                igf = dict(
+                    checkpoint_id="linter:ignore_imports",
+                    req_id=None,
+                    title="分层检查存在 ignore_imports 豁免",
+                    category="rule_violation",
+                    severity="Low",
+                    is_blocking=False,
+                    verdict="needs_human_review",
+                    evidence_source="deterministic_linter",
+                    evidence_scope="透明披露 .importlinter ignore_imports 规则，防止静默绕过",
+                    location_ref=c.get("linter_config_path"),
+                    path_valid=True,
+                    symbol_aligned=None,
+                    evidence_support="supported_by_fact",
+                    evidence_verified=True,
+                    evidence_payload_json={
+                        "check": "linter_ignore_audit",
+                        "linter_evidence": {
+                            "contract_id": "ignore_imports",
+                            "contract_name": "ignore_imports audit",
+                            "contract_type": "audit",
+                            "ignored_imports_count": lint_res["ignored_imports_count"],
+                            "ignored_imports": lint_res["ignored_imports"],
+                        },
+                    },
+                    next_action="人工确认 ignore_imports 豁免是否合理",
+                )
+                findings.append(igf)
+                linter_findings.append(igf)
+            for dw in lint_res["dynamic_import_warnings"]:
+                linter_warnings.append(f"{dw['file']}:{dw['line']} {dw['message']}")
+            if not lint_res["violations"] and not lint_res["security_warnings"]:
+                pf = dict(
+                    checkpoint_id="linter:summary",
+                    req_id=None,
+                    title="目标项目分层契约检查通过",
+                    category="rule_violation",
+                    severity="Info",
+                    is_blocking=False,
+                    verdict="pass",
+                    evidence_source="deterministic_linter",
+                    evidence_scope="目标项目静态 AST 分层契约检查全部通过",
+                    location_ref=c.get("linter_config_path"),
+                    path_valid=True,
+                    symbol_aligned=None,
+                    evidence_support="supported_by_fact",
+                    evidence_verified=True,
+                    evidence_payload_json={
+                        "check": "architecture",
+                        "linter_evidence": {
+                            "contract_id": "summary",
+                            "contract_name": "all_contracts",
+                            "contract_type": "summary",
+                            "contracts_count": lint_res["contracts_count"],
+                            "ignored_imports_count": lint_res["ignored_imports_count"],
+                        },
+                    },
+                    next_action="保留依据",
+                )
+                findings.append(pf)
+                linter_findings.append(pf)
 
         rcfg = c.get("retrieval_config") or {}
         rag_enabled = bool(rcfg.get("code_rag_enabled"))
@@ -519,6 +700,8 @@ class Service(Execution):
                 rag_ms = int((monotonic() - rag_start) * 1000)
 
         timings = TIMES | {"static_ms": int((monotonic() - start) * 1000)}
+        if linter_ms is not None:
+            timings["linter_ms"] = linter_ms
         if rag_enabled:
             timings["rag_ms"] = rag_ms
 
@@ -554,7 +737,7 @@ class Service(Execution):
                     "warning",
                     f"AST 分块超出上限 2000，已按优先级截断 {chunk_truncated} 块",
                 )
-            for w in rag_warnings:
+            for w in [*rag_warnings, *linter_warnings]:
                 event(tx, b, "warning", w)
 
             scan_index = index | {"plan": plan}
@@ -607,7 +790,12 @@ class Service(Execution):
             )
             if pending_nodes:
                 preview_data = self.preview_fields(
-                    c, facts, bid, chunks=chunks, retrieval_hits=retrieval_hits
+                    c,
+                    facts,
+                    bid,
+                    chunks=chunks,
+                    retrieval_hits=retrieval_hits,
+                    linter_findings=linter_findings,
                 )
                 if preview_data["preview_json"]["payload"]:
                     fields.update(preview_data)
@@ -634,9 +822,16 @@ class Service(Execution):
 
     def plan_or_report(self, tx, b, **fields):
         fields.setdefault("error_summary", None)
-        if b["input_snapshot_json"]["mode"] == "static_only":
+        c = b["input_snapshot_json"]
+        if c["mode"] == "static_only":
             advance(tx, b, "REPORT_GENERATING", execution_scope="static_only", **fields)
         else:
+            e2e_plan = build_e2e_plan(self, c)
+            if e2e_plan is not None:
+                runtime = dict(fields.get("runtime_json") or b.get("runtime_json") or {})
+                runtime["e2e_plan"] = e2e_plan
+                fields["runtime_json"] = runtime
+                b["runtime_json"] = runtime
             advance(
                 tx,
                 b,
@@ -671,7 +866,17 @@ class Service(Execution):
                 strict_offline=c["strict_offline"],
                 ai_mode=c["ai_provider_mode"],
                 current_stage="CANCELLED" if b["cancel_requested"] else b["status"],
+                ai_stage="alignment",
             )
+            if b["status"] == "AI_ANALYZING" and not b["cancel_requested"]:
+                parts = (b.get("preview_json") or {}).get("payload") or []
+                idx = (b.get("runtime_json") or {}).get("next_part", 0)
+                if (
+                    idx < len(parts)
+                    and parts[idx].get("node_type") == "cross_verify"
+                    and bool((c.get("cross_verify_config") or {}).get("enabled"))
+                ):
+                    result["ai_stage"] = "cross_verify"
             consents = tx.rows("privacy_consents", batch_id=bid)
             if consents:
                 result["privacy_decision"] = consents[-1]["decision"]

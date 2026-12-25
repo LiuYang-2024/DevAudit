@@ -4,7 +4,7 @@ import re
 
 LEVELS = ["Critical", "High", "Medium", "Low", "Info"]
 VERDICTS = ("pass", "fail_confirmed", "needs_human_review", "insufficient_evidence")
-CAPPED_SOURCES = frozenset({"llm_proposal", "code_rag", "graph_rag"})
+CAPPED_SOURCES = frozenset({"llm_proposal", "code_rag", "graph_rag", "cross_verify"})
 MATCH = "verified_match"
 DIFF = "mismatch_detected"
 UNKNOWN = "unverifiable"

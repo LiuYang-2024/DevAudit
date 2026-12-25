@@ -11,6 +11,9 @@ dynamic = ["dependencies"]
 [tool.setuptools.dynamic]
 dependencies = {file = "requirements.txt"}
 
+[project.optional-dependencies]
+e2e = ["playwright>=1.50,<2.0"]
+
 [project.scripts]
 devaudit = "devaudit.cli:main"
 

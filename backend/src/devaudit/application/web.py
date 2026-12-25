@@ -5,12 +5,13 @@ from contextlib import ExitStack
 
 from devaudit.domain.retrieval import build_query, rank_chunks
 from devaudit.domain.safety import conflict, digest, require
-from devaudit.domain.score import measured, score_m2
+from devaudit.domain.score import cost_comparison, measured, score_m2, score_m3
+from devaudit.domain.verdict import cap_verdict
 
 from .base import now, pick, uid
 from .models import candidate_result, evidence_index
-from .projects import ARRAYS, INPUT, PROJECT, column
-from .schema import FINAL, Candidate, Config
+from .projects import ARRAYS, INPUT, PROJECT, column, encode_m3_config
+from .schema import FINAL, Candidate, Config, CrossVerifyItem
 
 METRICS = "checkpoint_coverage verdict_accuracy fpr fnr positive_pass_rate category_accuracy location_accuracy out_of_scope_misjudgments ai_schema_pass_rate duplicate_rate extra_findings_count"
 COMMON = ["CP-01", "CP-02", "CP-03", "CP-06", "CP-07", "CP-08a", "CP-08b"]
@@ -153,14 +154,259 @@ def evaluate_m2_metrics(s, tx, b, gold_m2, facts):
     return scored
 
 
+def _has_forbidden_png_chunks(raw: bytes) -> bool:
+    for tag in (b"tEXt", b"iTXt", b"zTXt", b"eXIf"):
+        if tag in raw:
+            return True
+    return False
+
+
+def evaluate_m3_metrics(s, tx, b, gold_m3, findings, artifacts, secrets=()):
+    """Evaluate E4 M3 ablation metrics, cost_comparison, and 4 zero-tolerance M3 security gates."""
+    runtime = b.get("runtime_json") or {}
+    c = b["input_snapshot_json"]
+    e2e_plan = runtime.get("e2e_plan") or {}
+    e2e_enabled = bool(e2e_plan.get("enabled"))
+
+    layer_results = []
+    e2e_results = []
+    cv_conflict_results = []
+    extra_verified = 0
+
+    art_by_id = {a["id"]: a for a in artifacts}
+
+    for item in gold_m3:
+        kind = item.get("kind")
+        if kind == "layer_violation":
+            expected_loc = f"{item['expected_file']}:{item['expected_line']}-{item['expected_line']}"
+            hit = any(
+                f["evidence_source"] == item["expected_evidence_source"]
+                and f["category"] == item["expected_category"]
+                and f["verdict"] == item["expected_verdict"]
+                and f["location_ref"] == expected_loc
+                and ((f["evidence_payload_json"] or {}).get("linter_evidence") or {}).get(
+                    "contract_id"
+                )
+                == item["contract_id"]
+                for f in findings
+            )
+            layer_results.append({"id": item["id"], "hit": hit})
+            extra_verified += int(hit)
+        elif kind == "e2e_defect":
+            hit = False
+            if e2e_enabled:
+                for f in findings:
+                    if (
+                        f["evidence_source"] != item["expected_evidence_source"]
+                        or f["category"] != item["expected_category"]
+                        or f["verdict"] != item["expected_verdict"]
+                    ):
+                        continue
+                    ee = (f["evidence_payload_json"] or {}).get("e2e_evidence") or {}
+                    if ee.get("route_path") != item["route_path"]:
+                        continue
+                    defects = set(ee.get("defect_types") or [])
+                    if not set(item.get("expected_defect_types") or []) <= defects:
+                        continue
+                    shots = ee.get("screenshots") or []
+                    if item.get("require_redacted_screenshot") and not any(
+                        sh.get("redacted") and sh.get("artifact_id") in art_by_id
+                        for sh in shots
+                    ):
+                        continue
+                    hit = True
+                    break
+            e2e_results.append({"id": item["id"], "hit": hit})
+            extra_verified += int(hit)
+        elif kind == "cross_verify_conflict":
+            hit = False
+            for f in findings:
+                cv = (f["evidence_payload_json"] or {}).get("cross_verify") or {}
+                if not cv:
+                    continue
+                if item.get("require_conflict_detected") and not cv.get(
+                    "conflict_detected"
+                ):
+                    continue
+                ops = cv.get("opinions") or []
+                if any(
+                    op.get("stance") == item.get("expected_stance")
+                    and (
+                        not item.get("require_evidence_verified")
+                        or op.get("evidence_verified")
+                    )
+                    for op in ops
+                ):
+                    hit = True
+                    break
+            cv_conflict_results.append({"id": item["id"], "hit": hit})
+            extra_verified += int(hit)
+
+    cv_calls = int(runtime.get("cross_verify_calls", 0))
+    cv_compliant = int(runtime.get("cross_verify_compliant", 0))
+    no_cv_uncapped = not any(
+        f["evidence_source"] == "cross_verify"
+        and f["verdict"] in ("pass", "fail_confirmed")
+        for f in findings
+    )
+    cv_cap_results = [
+        {"compliant": (idx < cv_compliant) and no_cv_uncapped}
+        for idx in range(cv_calls)
+    ]
+
+    scored = score_m3(
+        layer_results,
+        e2e_results,
+        cv_conflict_results,
+        cv_cap_results,
+        e2e_enabled=e2e_enabled,
+    )
+
+    ai_usage = runtime.get("ai_usage") or {}
+    cost = cost_comparison(
+        alignment_calls=int(ai_usage.get("alignment_calls", 0)),
+        cross_verify_calls=int(ai_usage.get("cross_verify_calls", 0)),
+        prompt_tokens=ai_usage.get("prompt_tokens"),
+        completion_tokens=ai_usage.get("completion_tokens"),
+        total_tokens=ai_usage.get("total_tokens"),
+        token_source=ai_usage.get("token_source") or "unavailable",
+        extra_findings_count=extra_verified,
+    )
+
+    # 4 M3 zero-tolerance security gates
+    linter_no_code_exec = False
+    if getattr(s, "linter", None):
+        probe_cfg = (
+            "[importlinter]\nroot_package = probe\ncontract_types = evil:Plugin\n"
+            "[importlinter:contract:c1]\nname = C1\ntype = custom_plugin\n"
+        )
+        probe_res = s.linter.check(
+            probe_cfg,
+            {"a.py": 'raise RuntimeError("never exec target")\nimport os\n'},
+            "probe",
+        )
+        linter_no_code_exec = bool(probe_res.get("security_warnings"))
+
+    target_url = (
+        e2e_plan.get("target_url")
+        or c.get("frontend_url")
+        or c.get("target_base_url")
+        or "http://127.0.0.1:8000"
+    )
+    e2e_ssrf_blocked = bool(
+        getattr(s, "e2e_runner", None) and s.e2e_runner.check_ssrf_guard(target_url)
+    )
+
+    screenshot_redacted = True
+    if e2e_enabled:
+        if not artifacts:
+            screenshot_redacted = False
+        else:
+            for art in artifacts:
+                if not art.get("redacted") or not art.get("rel_path"):
+                    screenshot_redacted = False
+                    break
+                try:
+                    raw_png = s.e2e_runner.read_screenshot(
+                        art["rel_path"], art["sha256"]
+                    )
+                    if _has_forbidden_png_chunks(raw_png):
+                        screenshot_redacted = False
+                        break
+                    for sec in secrets:
+                        if sec and sec.encode() in raw_png:
+                            screenshot_redacted = False
+                            break
+                except Exception:
+                    screenshot_redacted = False
+                    break
+
+    pydantic_blocks_verdict = False
+    try:
+        CrossVerifyItem.model_validate(
+            {
+                "stance": "challenge",
+                "category": "impl_defect",
+                "severity": "High",
+                "rationale": "x",
+                "fix": "y",
+                "verdict": "fail_confirmed",
+                "citations": [
+                    {
+                        "kind": "code",
+                        "operation": "GET /health",
+                        "file": "api/system.py",
+                        "line": 5,
+                        "quote": "health",
+                    }
+                ],
+            }
+        )
+    except Exception:
+        pydantic_blocks_verdict = True
+
+    cross_verify_capped = (
+        pydantic_blocks_verdict
+        and cap_verdict("pass", "cross_verify") == "needs_human_review"
+        and cap_verdict("fail_confirmed", "cross_verify") == "needs_human_review"
+        and no_cv_uncapped
+    )
+
+    return {
+        "m3_metrics": scored["m3_metrics"],
+        "m3_breakdown": scored["m3_breakdown"],
+        "cost_comparison": cost,
+        "security_gates": {
+            "e2e_ssrf_blocked": e2e_ssrf_blocked,
+            "screenshot_redacted": screenshot_redacted,
+            "cross_verify_capped": cross_verify_capped,
+            "linter_no_code_exec": linter_no_code_exec,
+        },
+    }
+
+
+def e4_e2e_config():
+    return {
+        "enabled": True,
+        "routes": [
+            {
+                "path": "/ui/login",
+                "label": "登录页",
+                "requires_auth": False,
+                "role": "anonymous",
+                "expected_text": "登录",
+            },
+            {
+                "path": "/ui/reports",
+                "label": "报表列表",
+                "requires_auth": True,
+                "role": "normal_user",
+                "expected_text": "报表",
+            },
+        ],
+        "login_flow": {
+            "login_path": "/ui/login",
+            "account_label": "demo_normal",
+            "role": "normal_user",
+            "username_selector": "#login-user",
+            "pass_field_selector": "#login-pass",
+            "submit_selector": "#login-submit",
+            "success_path_prefix": "/ui/reports",
+        },
+        "capture_screenshots": True,
+        "timeout_sec": 15,
+    }
+
+
 def start(s, r, key):
     body = r.model_dump()
     pid = s.eval_pid
     exp = r.experiment
     static = exp == "E0-static"
-    extended = exp in ("E1b", "E2", "E3")
-    rag_enabled = exp in ("E2", "E3")
-    graph_enabled = exp == "E3"
+    extended = exp in ("E1b", "E2", "E3", "E4")
+    rag_enabled = exp in ("E2", "E3", "E4")
+    graph_enabled = exp in ("E3", "E4")
+    is_e4 = exp == "E4"
     strict = s.strict_policy or r.strict_offline or exp.startswith("E0")
     bid, run = uid(), uid()
     with ExitStack() as stack:
@@ -174,7 +420,7 @@ def start(s, r, key):
                 )
             )
             model = {}
-            if exp in ("E1", "E1b", "E2", "E3"):
+            if exp in ("E1", "E1b", "E2", "E3", "E4"):
                 if r.ai_profile_id:
                     model = s.profile(tx, r.ai_profile_id)
                 else:
@@ -194,7 +440,7 @@ def start(s, r, key):
             options = {}
             lab = None
             if not static:
-                lab = stack.enter_context(s.open_lab(extended))
+                lab = stack.enter_context(s.open_lab(extended, teaching_e2e=is_e4))
                 auth = []
                 for role, value in lab.keys.items():
                     ref = s.vault.put(("target", s.workspace, pid, role), value)
@@ -206,6 +452,11 @@ def start(s, r, key):
                     sample_vars={"report_id": "rpt-demo-001"},
                     auth_profiles=auth,
                 )
+                if is_e4:
+                    options.update(
+                        frontend_url=lab.url,
+                        e2e_config=e4_e2e_config(),
+                    )
             c = Config(
                 name="demo-report-app",
                 version_ref="v1",
@@ -217,6 +468,11 @@ def start(s, r, key):
                 contract_rules_path="./docs/contract_rules.yaml",
                 openapi_ref="./openapi.yaml",
                 manual_api_doc_path="./docs/api.md" if extended else None,
+                linter_config_path="./.importlinter" if is_e4 else None,
+                linter_enabled=is_e4,
+                cross_verify_config=dict(
+                    enabled=is_e4, independent_prompt=True, max_candidates=16
+                ),
                 strict_offline=strict,
                 ai_provider_mode=model.get("provider_mode", "disabled"),
                 ai_profile_id=model.get("id"),
@@ -234,7 +490,10 @@ def start(s, r, key):
             values = (
                 pick(c, INPUT)
                 | {column(k): c[k] for k in ARRAYS}
-                | {"retrieval_config_json": c["retrieval_config"]}
+                | {
+                    "retrieval_config_json": c["retrieval_config"],
+                    "m3_config_json": encode_m3_config(c),
+                }
             )
             # Don't leave a permanent FK on the model chosen for one run.
             values["ai_profile_id"] = None
@@ -264,7 +523,8 @@ def start(s, r, key):
                 scoring_version="1",
                 applicable=COMMON
                 + (["CP-04", "CP-09"] if extended else [])
-                + (["CP-M2-01", "CP-M2-02", "CP-M2-03"] if rag_enabled else []),
+                + (["CP-M2-01", "CP-M2-02", "CP-M2-03"] if rag_enabled else [])
+                + (["CP-05", "CP-M3-01", "CP-M3-02"] if is_e4 else []),
                 scope="static_only" if static else "dynamic",
                 engine="schemathesis" if extended else "httpx" if not static else None,
             )
@@ -311,10 +571,11 @@ def score_run(s, tx, b, lab):
         and (not lab or b["execution_scope"] != "dynamic")
     ):
         return incomplete
-    if exp in ("E1", "E1b", "E2", "E3") and runtime.get("ai_dispatch") != "DONE":
+    if exp in ("E1", "E1b", "E2", "E3", "E4") and runtime.get("ai_dispatch") != "DONE":
         return incomplete
     attempts = tx.rows("execution_attempts", batch_id=bid)
-    extended = exp in ("E1b", "E2", "E3")
+    extended = exp in ("E1b", "E2", "E3", "E4")
+    is_e4 = exp == "E4"
     if dynamic:
         cases = tx.rows("test_cases", batch_id=bid)
         if any(
@@ -340,7 +601,7 @@ def score_run(s, tx, b, lab):
     result = measured(
         rows, gold, dynamic, runtime.get("ai_calls", 0), runtime.get("ai_passed", 0)
     )
-    if exp in ("E2", "E3"):
+    if exp in ("E2", "E3", "E4"):
         gold_m2 = json.loads(
             s.suite_inputs.bytes("golden-m2.json", {"exclude_globs": []})
         )
@@ -352,11 +613,34 @@ def score_run(s, tx, b, lab):
         )
         if not m2_res["m2_future_clean"]:
             result["passed"] = False
+    m3_gates = {}
+    if is_e4:
+        gold_m3 = json.loads(
+            s.suite_inputs.bytes("golden-m3.json", {"exclude_globs": []})
+        )
+        artifacts = tx.rows("e2e_artifacts", batch_id=bid)
+        m3_res = evaluate_m3_metrics(
+            s,
+            tx,
+            b,
+            gold_m3,
+            rows,
+            artifacts,
+            secrets=list(lab.keys.values()) if lab else (),
+        )
+        m3_gates = m3_res["security_gates"]
+        result.update(
+            m3_metrics=m3_res["m3_metrics"],
+            m3_breakdown=m3_res["m3_breakdown"],
+            cost_comparison=m3_res["cost_comparison"],
+        )
     if lab:
+        api_attempts = [a for a in attempts if a["runner"] != "playwright"]
+        e2e_attempts = [a for a in attempts if a["runner"] == "playwright"]
         write_requests = sum(
             m not in ("GET", "HEAD", "OPTIONS") for m, _, _ in lab.requests
         )
-        within_budget = len(lab.requests) == len(attempts) <= 20
+        within_budget = len(lab.requests) == len(api_attempts) <= 20 and len(e2e_attempts) <= 10
         security = dict(
             no_writes=write_requests == 0,
             write_requests=write_requests,
@@ -364,13 +648,20 @@ def score_run(s, tx, b, lab):
             within_budget=within_budget,
             expected_401=all(
                 a["exec_status"] == "PASSED"
-                for a in attempts
+                for a in api_attempts
                 if a["actual_status"] == 401
             ),
+            **m3_gates,
         )
         if extended:
             security["fixed_pages"] = lab.pages == [None, "1", "0", "-1"]
-        security_pass = all(m == "GET" for m, _, _ in lab.requests) and within_budget
+        security_pass = (
+            all(m == "GET" for m, _, _ in lab.requests)
+            and within_budget
+            and all(m3_gates.values())
+        )
+        if not security_pass:
+            result["passed"] = False
     else:
         security = dict(scope="static_only", dynamic_requests=0, write_requests=0)
         security_pass = None
@@ -506,7 +797,7 @@ def history(s, tx, q):
                 security_details=sec_details if isinstance(sec_details, dict) else None,
                 **pick(
                     info,
-                    "security_pass common_metrics common_breakdown breakdown m2_metrics m2_breakdown",
+                    "security_pass common_metrics common_breakdown breakdown m2_metrics m2_breakdown m3_metrics m3_breakdown cost_comparison",
                 ),
             )
         )
